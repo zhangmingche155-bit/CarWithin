@@ -17,13 +17,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Show Xcode version
+        run: xcodebuild -version
       - name: Generate Xcode project
         run: python3 Tools/generate_project.py
       - name: Build (unsigned)
         run: |
+          set -o pipefail
           xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
-            -configuration Release -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
-            -derivedDataPath build/source
+            -configuration Debug -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build/source 2>&1 | tee build.log
+      - name: Show build errors
+        if: failure()
+        run: |
+          grep -E 'error:|fatal error|BUILD FAILED|The following build commands failed' build.log | head -30 | while IFS= read -r line; do echo "::error::$line"; done
+          tail -50 build.log
       - name: Package IPA
         run: |
           APP=$(find build/source/Build/Products -maxdepth 2 -name 'TDSCarKit.app' | head -1)
@@ -37,3 +46,9 @@ jobs:
         with:
           name: CarWithin-CRV-unsigned
           path: CarWithin-CRV-unsigned.ipa
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
