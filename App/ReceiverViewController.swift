@@ -19,7 +19,6 @@ import Security
 
 final class ReceiverViewController: UIViewController, CLLocationManagerDelegate {
     private let receiver = NativeReceiver()
-    private let antBMS = ANTBMSController()
     private let bluetooth = BLEBootstrap()
     private let sameDevice = SameDeviceProbe()
     private let transportProbe = DirectAccessoryTransport()
@@ -77,7 +76,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let httpsStatus = StatusLabel()
     private let portStatus = StatusLabel()
     private let pictureInPictureButton = UIButton(type: .system)
-    private let driveControl = ChoiceMenu(items: [CWL("左舵"), CWL("右舵")])
     private let networkSummary = UILabel()
     private let locationManager = CLLocationManager()
     private var awaitingNetworkPermission = false
@@ -615,7 +613,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var updateSheetAutomatic = false
     private static let projectURL = URL(string: "https://github.com/xmz28/CarWithin")!
     private static let releasesURL = projectURL.appendingPathComponent("releases")
-    private static let authorURL = URL(string: "https://v.douyin.com/x64M2NbYj0A/")!
     private var lines: [String] = []
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
@@ -636,19 +633,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var projectionLastBatteryAt: Date?
     private var projectionBatteryWork: DispatchWorkItem?
     #endif
-    private var latestProjectionReading: ANTBMSReading?
     private var projectionPhase: String?
     private let handlebarBluetooth = HandlebarBluetoothControl()
     private let projectionActivityEnabledKey = "projectionActivityEnabled"
     private let projectionActivityDefaultEnabled = false
-    private let projectionBatteryOutputKey = "projectionActivityBMSOutput"
-    private let projectionBatteryFields: [ANTBMSCardConfiguration.Field] = [.charge, .voltage, .power]
-
-    private var projectsBatteryToActivity: Bool {
-        let defaults = UserDefaults.standard
-        return defaults.object(forKey: projectionBatteryOutputKey) as? Bool
-            ?? projectionBatteryFields.contains { defaults.bool(forKey: "projectionActivityBMS." + $0.rawValue) }
-    }
 
     func handleProjectionURL(_ url: URL) {
         guard url.scheme?.lowercased() == "carwithin",
@@ -695,7 +683,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         guard UserDefaults.standard.object(forKey: projectionActivityEnabledKey) as? Bool ?? projectionActivityDefaultEnabled else { return }
         #if os(iOS) && !targetEnvironment(macCatalyst)
         guard #available(iOS 16.2, *) else { return }
-        let showsBattery = projectsBatteryToActivity && antBMS.isReadingEnabled
+        let showsBattery = false
         guard let phase = projectionPhase ?? (showsBattery ? "battery" : nil),
               let newPhase = ProjectionActivity.Phase(rawValue: phase) else {
             if projectionLastPhase != nil { endProjectionActivity(clearPhase: false) }
@@ -704,14 +692,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if let previous = projectionLastPhase, (previous == "battery") != (phase == "battery") {
             endProjectionActivity(clearPhase: false)
         }
-        let selected = projectionBatteryFields.filter { UserDefaults.standard.bool(forKey: "projectionActivityBMS." + $0.rawValue) }
-        let fields = selected.isEmpty ? [ANTBMSCardConfiguration.Field.charge] : selected
-        let battery = fields.compactMap { field -> String? in
-            guard showsBattery, let reading = latestProjectionReading,
-                  reading.available.contains(field.rawValue) else { return nil }
-            return field.text(reading)
-        }
-        let now = Date()
+        let battery: [String] = []
         if !force, projectionLastPhase == phase, !battery.isEmpty, let last = projectionLastBatteryAt,
            now.timeIntervalSince(last) < 5 {
             if projectionBatteryWork == nil {
@@ -800,8 +781,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 "tailing": { [unowned self] in self.headUnitOutput.selectedSegmentIndex = HeadUnitOutput.tailing.menuIndex; self.refreshVideoOutputSummary(); return self.headUnitPage() },
                 "web": headUnitPage, "log": logPage, "debug": debugModePage, "lab": diagnosticsPage, "about": aboutPage,
                 "usage": usagePage, "updates": aboutPage, "https": httpsSettingsPage,
-                "thanks": { ContributionsViewController() }, "support": { DeveloperSupportViewController(openAlipayOnEntry: false) }, "support-auto": { DeveloperSupportViewController() },
-                "support-info": { SupportInformationViewController() }]
+]
             if arguments.indices.contains(index + 1), let make = pages[arguments[index + 1]] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                     self?.settingsNavigation?.pushViewController(make(), animated: false)
@@ -1102,7 +1082,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         pictureInPictureButton.setImage(UIImage(systemName: "pip.enter"), for: .normal)
         pictureInPictureButton.addTarget(self, action: #selector(startPictureInPicture), for: .touchUpInside)
         videoActions.isHidden = true
-        fullscreenButton.isHidden = false; pictureInPictureButton.isHidden = false
+        fullscreenButton.isHidden = false; pictureInPictureButton.isHidden = true // No phone preview for CarLife output.
         videoActions.tag = 8801
         stack.addArrangedSubview(videoActions)
         Self.barControls.forEach { controlBar.addArrangedSubview(makeControlButton($0)) }
@@ -1206,17 +1186,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if control == .siri { self.handlebarBluetooth.siriRequested() }
             self.receiver.press(control)
         }
-        antBMS.liveActivityRows = { [weak self] in self?.projectionActivitySettingsRow() ?? [] }
-        antBMS.onLiveReading = { [weak self] reading in
-            guard let self else { return }
-            self.latestProjectionReading = reading
-            self.refreshProjectionActivity()
-        }
-        antBMS.onLog = { [weak self] in self?.log($0) }
-        antBMS.onImage = { [weak self] image, configuration in
-            self?.receiver.setBMSOverlay(image, configuration: configuration)
-        }
-        antBMS.attach(to: videoSurface)
         videoSurface.onLog = { [weak self] in self?.log($0) }
         videoSurface.onKeyframeNeeded = { [weak self] reason in
             guard let self else { return }
@@ -1571,13 +1540,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         (settingsNavigation?.topViewController as? SettingsPageController)?.reload()
     }
     private func updateVideoAspect() {
-        antBMS.recordingVehicleName = headUnitOutput.selectedTitle
-        if let profile = outputMode.zeehoProfile {
-            let size = zeehoSourceSize(for: profile)
-            antBMS.aspectRatio = CGFloat(size.width) / CGFloat(size.height)
-        } else {
-            antBMS.aspectRatio = outputMode == .ninebotSeven ? 1024 / 600 : outputMode == .ninebot43 ? 480 / 272 : 848 / 480
-        }
         guard videoHeight != nil else { return }
         let plan = running ? (liveDisplay ?? planDisplay(for: targetScreen)) : planDisplay(for: targetScreen)
         let width = plan.width, height = plan.height
@@ -1823,7 +1785,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private func configureDisplay(_ config: inout ReceiverConfiguration) {
         let screen = targetScreen
         let plan = planDisplay(for: screen)
-        config.rightHandDrive = driveControl.selectedSegmentIndex == 1
+        config.rightHandDrive = false // Fixed left-hand drive (CR-V).
         config.width = plan.width; config.height = plan.height
         config.maxFPS = plan.fps; config.videoCodec = plan.codec
         config.widthPhysicalMM = plan.iconWidthMM
@@ -1907,9 +1869,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         config.carLifeAddress = !config.carLifeEnabled || carLifeAddress.isEmpty ? nil : carLifeAddress
     }
     @objc private func toggleSettings() { revealSettings() }
-    @objc private func driveChanged() {
-        UserDefaults.standard.set(driveControl.selectedSegmentIndex == 1, forKey: "rightHandDrive")
-    }
     @objc private func orientationChanged() {
         guard !running else { return }
         UserDefaults.standard.set(orientationControl.selectedSegmentIndex == 1, forKey: "portraitDisplay")
@@ -2333,8 +2292,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard saveSettings(config) else { return }
             if keepAliveSwitch.isOn { keepAlive.start() }
             view.endEditing(true); running = true; modeControl.isEnabled = false; setEditing(false)
-            antBMS.recordingVehicleName = headUnitOutput.selectedTitle
-            antBMS.setReceiving(true)
             receiverPicker.isEnabled = false; receiverBrowser.stop()
             UIApplication.shared.isIdleTimerDisabled = true
             startButton.setTitle(CWL("停止 iPad 连接"), for: .normal)
@@ -2374,8 +2331,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if keepAliveSwitch.isOn { keepAlive.start() }
             view.endEditing(true)
             running = true; modeControl.isEnabled = false; setEditing(false)
-            antBMS.recordingVehicleName = headUnitOutput.selectedTitle
-            antBMS.setReceiving(true)
             startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
             startButton.configuration?.image = UIImage(systemName: "stop.fill")
             statusLabel.text = CWL("正在启动本机 CarPlay…")
@@ -2431,8 +2386,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         if keepAliveSwitch.isOn { keepAlive.start() }
         view.endEditing(true)
         running = true; modeControl.isEnabled = false; setEditing(false)
-        antBMS.recordingVehicleName = headUnitOutput.selectedTitle
-        antBMS.setReceiving(true)
         startButton.setTitle(CWL("停止接收"), for: .normal)
         startButton.configuration?.image = UIImage(systemName: "stop.fill")
         UIApplication.shared.isIdleTimerDisabled = true; statusLabel.text = CWL("正在启动接收服务…")
@@ -2595,7 +2548,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         instrumentAutoStartGeneration = UUID()
         instrumentAutoStartSuppressed = allowInstrumentAutoRestart ? nil : instrumentAutoStartEndpoint()?.key
         if !keepVehicleNavigation {
-            antBMS.setReceiving(false)
         }
         localStartupID = nil
         receiver.onProjectionVideoReady = nil
@@ -2813,7 +2765,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         codecControl.isEnabled = value
         [sizeModeControl, iconSizeControl, performanceControl].forEach { $0.isEnabled = value }
         [autoRestartSwitch, showTouchesSwitch, carButtonSwitch].forEach { $0.isEnabled = value }
-        driveControl.isEnabled = value
         bluetoothSetupSwitch.isEnabled = value
         transportProbeButton.isEnabled = value
         headUnitOutput.isEnabled = value
@@ -3120,8 +3071,7 @@ extension ReceiverViewController {
             defaults.set(true, forKey: "videoOutputEnabled"); defaults.set(60, forKey: "displayMaxFPS")
             defaults.set(true, forKey: "didApplyBrowserDefaultV3")
         }
-        driveControl.selectedSegmentIndex = defaults.bool(forKey: "rightHandDrive") ? 1 : 0
-        driveControl.addTarget(self, action: #selector(driveChanged), for: .valueChanged)
+        defaults.set(false, forKey: "rightHandDrive") // Fixed left-hand drive.
         orientationControl.selectedSegmentIndex = defaults.bool(forKey: "portraitDisplay") ? 1 : 0
         orientationControl.addTarget(self, action: #selector(orientationChanged), for: .valueChanged)
         resolutionControl.selectedSegmentIndex = min(ReceiverConfiguration.resolutions.count - 1, max(0,
@@ -3156,10 +3106,9 @@ extension ReceiverViewController {
         httpsTokenField.addTarget(self, action: #selector(saveHTTPSFields), for: .editingDidEnd)
         passwordField.textContentType = .password
         ipField.keyboardType = .decimalPad
-        let legacyPiPEnabled = defaults.object(forKey: "pictureInPictureEnabled") as? Bool ?? true
-        pictureInPictureTiming.selectedSegmentIndex = defaults.object(forKey: "pictureInPictureTiming") as? Int ?? (legacyPiPEnabled ? 1 : 0)
+        pictureInPictureTiming.selectedSegmentIndex = 0 // PiP preview disabled; no phone preview needed for CarLife.
         pictureInPictureTiming.addTarget(self, action: #selector(pictureInPictureTimingChanged), for: .valueChanged)
-        keepAliveSwitch.isOn = defaults.object(forKey: "backgroundKeepAlive") as? Bool ?? true
+        keepAliveSwitch.isOn = true // Background keep-alive is always on; no settings toggle (CR-V CarLife).
         keepAliveSwitch.addTarget(self, action: #selector(keepAliveChanged), for: .valueChanged)
         automaticVehiclePresetUpdate.isOn = defaults.object(forKey: Self.vehiclePresetAutoUpdateKey) as? Bool ?? true
         automaticVehiclePresetUpdate.addTarget(self, action: #selector(vehiclePresetUpdateSwitchChanged), for: .valueChanged)
@@ -3592,7 +3541,6 @@ extension ReceiverViewController {
             .action(CWL("版本记录"), icon: ("clock.arrow.circlepath", .systemPurple)) { [unowned self] in
                 self.showVersionHistory()
             },
-            .page(CWL("赞赏与支持"), icon: ("hands.sparkles.fill", .systemOrange)) { ContributionsViewController() }
         ]
     }
 
@@ -3757,27 +3705,15 @@ extension ReceiverViewController {
                         case .browser: return CWL("Wi-Fi 伴音")
                         }
                     }) { [unowned self] in self.soundPage() },
-                    .control(CWL("驾驶位"), icon: ("steeringwheel", .systemTeal), driveControl),
                     .page(CWL("车辆名称与按钮"), icon: ("car.fill", .systemTeal)) { [unowned self] in self.vehiclePage() },
                     .page(CWL("车把按键（实验）"), icon: ("gamecontroller", .systemBlue)) { [unowned self] in self.handlebarPage() }
                 ]),
-                SettingsSection("电池", [
-                    .page("电池与 BMS", icon: ("battery.100", .systemGreen)) { [unowned self] in self.antBMS.settingsPage() }
-                ]),
-                SettingsSection(CWL("后台与画中画"), footer: CWL("锁屏前，请在 iPhone「设置 › 通用 › CarPlay › CarWithin」中打开「锁定时允许 CarPlay」。后台运行会增加耗电。画中画仅显示实时画面。离开 App 时自动开启需打开 iPhone「设置 › 通用 › 画中画」中的自动选项。"), [
-                    .control(CWL("锁屏与后台继续运行"), icon: ("lock.fill", .systemPurple), keepAliveSwitch),
-                    .control(CWL("画中画开启时机"), icon: ("pip.fill", .systemIndigo), pictureInPictureTiming)
-                ]),
-                SettingsSection(CWL("支持"), [
-                    .externalLink(CWL("关注作者"), icon: ("heart.fill", .systemRed), detail: CWL("抖音")) {
-                        UIApplication.shared.open(Self.authorURL)
-                    },
-                    .page(CWL("请我喝杯咖啡"), icon: ("cup.and.saucer.fill", .systemOrange)) {
-                        DeveloperSupportViewController()
-                    },
+                SettingsSection(CWL("诊断与实验"), [
                     .page(CWL("诊断与实验"), icon: ("stethoscope", .systemTeal), detail: {
                         LocalDiagnosticLog.isDebugModeEnabled ? CWL("调试模式已开启") : nil
-                    }) { [unowned self] in self.diagnosticsPage() },
+                    }) { [unowned self] in self.diagnosticsPage() }
+                ]),
+                SettingsSection(CWL("关于"), [
                     .externalLink(CWL("反馈与建议"), icon: ("bubble.left.and.bubble.right.fill", .systemBlue)) {
                         UIApplication.shared.open(URL(string: "https://v.wjx.cn/vm/e5IX6eZ.aspx")!)
                     },
@@ -4066,21 +4002,10 @@ extension ReceiverViewController {
                 if active { self.refreshProjectionActivity(force: true) }
                 else { self.endProjectionActivity(clearPhase: false) }
             }
-            let batteryOutput = savedSwitch(projectionBatteryOutputKey, defaultValue: projectsBatteryToActivity) { [weak self] _ in
-                self?.refreshProjectionActivity(force: true)
-            }
-            let rows = projectionBatteryFields.map { field in
-                SettingsRow.control(field.title, icon: ("battery.100", .systemGreen),
-                    savedSwitch("projectionActivityBMS." + field.rawValue) { [weak self] _ in
-                        self?.refreshProjectionActivity(force: true)
-                    })
-            }
             return [
                 SettingsSection([
-                    .control(CWL("显示实时活动"), icon: ("capsule.fill", .systemIndigo), enabled),
-                    .control(CWL("在实时活动显示 BMS"), icon: ("battery.100", .systemGreen), batteryOutput)
-                ]),
-                SettingsSection(CWL("BMS 显示内容"), footer: CWL("未选项目时默认显示电量。开启 BMS 读取后，没有有效读数时会显示等待电池数据。"), rows)
+                    .control(CWL("显示实时活动"), icon: ("capsule.fill", .systemIndigo), enabled)
+                ])
             ]
         }
     }
