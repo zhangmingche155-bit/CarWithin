@@ -208,7 +208,7 @@ final class CarLifeOutput {
     private func publishDiag() {
         var text = lastState
         if link != nil {
-            text += "\n诊断：已收 \(rxBytes) 字节"
+            text += "\n诊断：已收 \(rxBytes) 字节，已发 \(link?.txBytes ?? 0) 字节，待发 \(link?.pendingBytes ?? 0) 字节"
             if !firstRxHex.isEmpty { text += "，首包 \(firstRxHex)" }
             if let session { text += "，步骤 \(session.diagStep)" }
         }
@@ -230,6 +230,8 @@ private final class Link: NSObject, StreamDelegate {
     var onData: ((Data) -> Void)?
     var onEnd: ((String) -> Void)?
     private(set) var pendingBytes = 0
+    /// Bytes the output stream actually accepted; proves writes leave the app.
+    private(set) var txBytes = 0
     private var progressAt = DispatchTime.now()
 
     init(session: EASession) { eaSession = session }
@@ -285,6 +287,7 @@ private final class Link: NSObject, StreamDelegate {
                 return output.write(base.assumingMemoryBound(to: UInt8.self), maxLength: outBuffer.count)
             }
             if written > 0 {
+                txBytes += written
                 outBuffer.removeFirst(written)
                 pendingBytes = outBuffer.count
                 progressAt = .now()
@@ -323,7 +326,7 @@ private final class Link: NSObject, StreamDelegate {
 
 // MARK: - Framing
 
-struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data; var frameType: Int = 3 }
+struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data; var frameType: Int = 0 }
 
 enum CarLifeError: LocalizedError {
     case protocolViolation(String)
@@ -543,10 +546,14 @@ private final class Session {
     private(set) var authenticated = false
     var diagStep: String {
         var text = authenticated ? "已建立会话" : deviceSent ? "已发设备信息" : profile != nil ? "已回版本" : "等车机首包"
+        if versionPackets > 1 { text += "（版本包×\(versionPackets)）" }
         if lastCommand >= 0 { text += "，末命令 0x" + String(lastCommand, radix: 16) }
         text += "，推流\(streaming ? "开" : "关")，已发视频帧 \(framesSent)"
         if !commandHistory.isEmpty {
-            text += "，命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
+            text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
+        }
+        if !sentHistory.isEmpty {
+            text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
         return text
     }
@@ -556,6 +563,8 @@ private final class Session {
     private var deviceSent = false, authAnswered = false, authAccepted = false
     private var lastCommand = -1
     private var commandHistory: [Int] = []
+    private var sentHistory: [Int] = []
+    private var versionPackets = 0
     private var heartbeatCounter: Int64 = 0
     private var pendingKeyframe: (picture: [Data], parameterSets: [Data])?
     private var streaming = false
@@ -592,7 +601,7 @@ private final class Session {
     func receive(_ wire: CarLifeMessage) throws {
         guard active else { return }
         let message = try crypto.transform(wire, encrypt: false)
-        lastCommand = message.id & 0xffff
+        lastCommand = message.id
         if commandHistory.last != lastCommand { commandHistory.append(lastCommand); if commandHistory.count > 32 { commandHistory.removeFirst() } }
         guard profile != nil || message.id == 98305 else { return }
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
@@ -603,8 +612,13 @@ private final class Session {
             let payload = try? proto()
             let major = payload?.number(1) ?? 0
             profile = Profile(major: major) ?? .current
+            versionPackets += 1
+            if versionPackets > 1 {
+                // Head unit restarted the handshake; forget prior progress and resend in full.
+                deviceSent = false; authAnswered = false; authAccepted = false; streaming = false
+            }
             log?(CWL("协议版本 {1}.{2}", [String(describing: major), String(describing: payload?.number(2) ?? 0)]))
-            send(1, 65538, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
+            send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
             sendDevice()
             send(1, 65563) // sync 0x1001b (Crelay wired enum; 0x1005b does not exist)
             send(1, 65560) // screenOn 0x10018
@@ -615,8 +629,8 @@ private final class Session {
             requestKeyframe(CWL("提前请求关键帧"))
             send(1, 65604, CarLifeProtoWriter().number(1, 1)
                 .bytes(2, CarLifeProtoWriter().number(1, 0).number(2, 1).data).data)
-            send(1, 65611, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
-            send(1, 65617, Data(), frameType: 1)
+            send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
+            send(1, 65617, Data())
             // Crelay moduleRegister: {1:count, 2:{1:module, 2:status}...}, order 1,3,4,2, status 0.
             var modules = CarLifeProtoWriter().number(1, 4)
             for moduleID: Int64 in [1, 3, 4, 2] {
@@ -677,7 +691,7 @@ private final class Session {
             // module 3 on. Then flush any keyframe cached before handshake end.
             send(1, 65563)
             send(3, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data)
-            send(1, 65589, Data(), frameType: 0) // mediaMetadata 0x10035
+            send(1, 65589, Data()) // mediaMetadata 0x10035
             send(1, 65563); send(1, 65563)
             send(1, 65574, CarLifeProtoWriter().number(1, 1)
                 .bytes(2, CarLifeProtoWriter().number(1, 3).number(2, 1).data).data)
@@ -719,9 +733,11 @@ private final class Session {
             String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
         }
         let version = ProcessInfo.processInfo.operatingSystemVersion
+        let osVersion = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
         send(1, 65540, CarLifeProtoWriter().text(1, "iOS").text(4, "iOS").text(7, "iPhone")
             .text(14, machine.isEmpty ? "iPhone" : machine)
-            .text(36, "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)")
+            .text(19, osVersion).text(20, osVersion).text(22, "TempDMToken123")
+            .text(36, osVersion)
             .text(38, "TempDMToken123").data)
         deviceSent = true
     }
@@ -773,7 +789,7 @@ private final class Session {
         let now = DispatchTime.now().uptimeNanoseconds
         if now - lastSent.uptimeNanoseconds > 1_000_000_000 {
             heartbeatCounter += 200
-            send(1, 65590, CarLifeProtoWriter().number(1, heartbeatCounter).data, frameType: 2) // clientHeartbeat 0x10036
+            send(1, 65590, CarLifeProtoWriter().number(1, heartbeatCounter).data) // clientHeartbeat 0x10036
         }
         // Some head units only recover from decoder resets at a keyframe; keep them regular.
         if streaming, now - lastKeyframeRequest.uptimeNanoseconds >= 1_500_000_000 { requestKeyframe(nil) }
@@ -791,11 +807,12 @@ private final class Session {
     }
 
     @discardableResult
-    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), frameType: Int = 3) -> Bool {
+    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), frameType: Int = 0) -> Bool {
         guard active, let link = channels[channel] else { return false }
         do {
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: frameType), encrypt: true)
             link.write(try CarLifeFraming.encode(message), channel: channel)
+            if sentHistory.last != id { sentHistory.append(id); if sentHistory.count > 32 { sentHistory.removeFirst() } }
             lastSent = .now()
             return true
         } catch {
