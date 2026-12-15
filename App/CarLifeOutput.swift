@@ -36,7 +36,7 @@ final class CarLifeOutput {
     /// compares connectionID in its disconnect handler; we previously ignored
     /// it, so a re-enumerated head unit (new connectionID) could never get a
     /// fresh EASession while the stale link was still set.
-    private var accessoryConnectionID: UInt = 0
+    private var accessoryConnectionID: Int = 0
     private var sessionCreateCount = 0
 
     var onLog: ((String) -> Void)?
@@ -146,7 +146,7 @@ final class CarLifeOutput {
         state(CWL("CarLife：USB 已连接车机，握手中"))
     }
 
-    private func accessoryDisconnected(connectionID: UInt?) {
+    private func accessoryDisconnected(connectionID: Int?) {
         // Crelay compares connectionIDs: an unrelated accessory disconnecting
         // must not kill the head-unit session. Unknown ID keeps old behavior.
         if let connectionID, link != nil, connectionID != accessoryConnectionID {
