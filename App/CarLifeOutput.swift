@@ -12,8 +12,9 @@ import Darwin
 
 /// Sends the CarPlay picture to a head unit's CarLife app over USB and takes touches/keys back.
 /// The head unit exposes protocol com.baidu.CarLifeVehicleProtocol; one EASession carries all
-/// CarLife channels, each packet prefixed with an 8-byte outer header (channel in byte 0,
-/// big-endian inner length in bytes 4...7) followed by the usual CarLife framed message.
+/// CarLife channels, each packet prefixed with an 8-byte outer header (big-endian channel in bytes 0...3,
+/// big-endian inner length in bytes 4...7; verified on-car 2026-12-15: head unit sends
+/// 00 00 00 01 | 00 00 00 0c | inner version frame) followed by the usual CarLife framed message.
 /// Video is H.264 Annex-B on channel 2. Sound stays on the iPhone / Bluetooth.
 final class CarLifeOutput {
     static let protocolName = "com.baidu.CarLifeVehicleProtocol"
@@ -121,7 +122,8 @@ final class CarLifeOutput {
     private func drainReceiveBuffer(session: Session, link: Link) {
         while receiveBuffer.count >= 8 {
             let bytes = [UInt8](receiveBuffer.prefix(8))
-            let channel = Int(bytes[0])
+            // Head unit sends channel as big-endian Int32 (byte 3); accept byte 0 too.
+            let channel = bytes[3] != 0 ? Int(bytes[3]) : Int(bytes[0])
             let length = Int(UInt32(bytes[4]) << 24 | UInt32(bytes[5]) << 16 | UInt32(bytes[6]) << 8 | UInt32(bytes[7]))
             guard (1...7).contains(channel), length >= 0, length <= CarLifeFraming.maximumMessageBytes else {
                 log("CarLife USB: 外层帧头无效 channel=\(channel) length=\(length) 首字节=\(bytes.map { String(format: "%02x", $0) }.joined(separator: " "))，丢弃缓冲等待重同步")
@@ -258,7 +260,7 @@ private final class Link: NSObject, StreamDelegate {
 
     func write(_ data: Data, channel: Int) {
         var packet = Data(capacity: 8 + data.count)
-        packet.append(contentsOf: [UInt8(channel), 0, 0, 0])
+        packet.append(contentsOf: [0, 0, 0, UInt8(channel)])
         let length = UInt32(data.count)
         packet.append(contentsOf: [UInt8(length >> 24), UInt8((length >> 16) & 255),
                                    UInt8((length >> 8) & 255), UInt8(length & 255)])
