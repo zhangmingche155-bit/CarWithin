@@ -8,7 +8,7 @@ enum LocalTLSIdentity {
     /// Internal Keychain label from before the rename; kept so the trusted certificate survives updates.
     private static let certificateLabel = CWL("CarPlays 浏览器 HTTPS")
     private static let rootTag = Data("com.carwithin.browser-https.root".utf8)
-    private static let rootLabel = "CarWithin HTTPS Root"
+    private static let rootLabel = "飞Car HTTPS Root"
     private static let addressesKey = "browserHTTPSAddresses.v2"
     private static let expiryKey = "browserHTTPSExpiry.v2"
     private static let validityDays = 397
@@ -141,10 +141,10 @@ enum LocalTLSIdentity {
         let point = try publicKeyPoint(key)
         let issuerPoint = isRoot ? point : try publicKeyPoint(issuerKey)
         let suffix = SHA256.hash(data: issuerPoint).prefix(4).map { String(format: "%02X", $0) }.joined()
-        let issuer = name("CarWithin HTTPS " + suffix)
+        let issuer = name("飞Car HTTPS " + suffix)
         let notBefore = Date().addingTimeInterval(-3600)
         let notAfter = Date().addingTimeInterval((isRoot ? 3650 : 397) * 86_400)
-        let tbs = tbsCertificate(publicKey: point, issuer: issuer, subject: isRoot ? issuer : name("CarWithin"),
+        let tbs = tbsCertificate(publicKey: point, issuer: issuer, subject: isRoot ? issuer : name("飞Car"),
                                  addresses: addresses, notBefore: notBefore, notAfter: notAfter, isRoot: isRoot)
         var error: Unmanaged<CFError>?
         guard let signature = SecKeyCreateSignature(issuerKey, .ecdsaSignatureMessageX962SHA256, tbs as CFData, &error) as Data? else {
@@ -236,12 +236,12 @@ extension LocalTLSIdentity {
         let certificate: [String: Any] = [
             "PayloadType": "com.apple.security.root", "PayloadVersion": 1,
             "PayloadUUID": UUID().uuidString, "PayloadIdentifier": identifier + ".root",
-            "PayloadDisplayName": CWL("CarWithin HTTPS 根证书"), "PayloadContent": root
+            "PayloadDisplayName": CWL("飞Car HTTPS 根证书"), "PayloadContent": root
         ]
         let configuration: [String: Any] = [
             "PayloadType": "Configuration", "PayloadVersion": 1,
             "PayloadUUID": UUID().uuidString, "PayloadIdentifier": identifier,
-            "PayloadDisplayName": "CarWithin HTTPS", "PayloadContent": [certificate]
+            "PayloadDisplayName": "飞Car HTTPS", "PayloadContent": [certificate]
         ]
         return try PropertyListSerialization.data(fromPropertyList: configuration, format: .xml, options: 0)
     }
@@ -249,13 +249,13 @@ extension LocalTLSIdentity {
     static func setupPage(root: Data, port: UInt16) -> Data {
         Data("""
         <!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>CarWithin HTTPS</title><style>
+        <title>飞Car HTTPS</title><style>
         :root{color-scheme:light dark}body{max-width:40rem;margin:3rem auto;padding:0 1rem;font:16px/1.6 system-ui}
         code{overflow-wrap:anywhere}li{margin:.75rem 0}
         </style>
-        <h1>\(CWL("配置 CarWithin HTTPS"))</h1>
+        <h1>\(CWL("配置 飞Car HTTPS"))</h1>
         <ol>
-        <li>\(CWL("在 CarWithin 的日志中核对根证书 SHA-256"))<br><code>\(fingerprint(root))</code></li>
+        <li>\(CWL("在 飞Car 的日志中核对根证书 SHA-256"))<br><code>\(fingerprint(root))</code></li>
         <li>iPhone / iPad：<a href="/carwithin.mobileconfig">\(CWL("下载描述文件"))</a>\(CWL("，在「设置」安装。之后进入「通用 → 关于本机 → 证书信任设置」，为该证书启用完全信任。"))</li>
         <li>Android：<a href="/carwithin.crt" download>\(CWL("下载 CA 证书"))</a>\(CWL("，在系统「设置」搜索「安装证书」，选择「CA 证书」，安装下载的文件。不同机型的菜单名称可能不同。安装后用支持系统用户证书的浏览器打开 HTTPS 接收页。"))</li>
         </ol>

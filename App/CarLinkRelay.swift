@@ -37,7 +37,7 @@ final class CarLinkRelay {
             guard let self, let candidate, self.connection === candidate else { return }
             switch state {
             case .ready:
-                self.sendJSON(["type": "hello", "version": 0, "role": "producer", "name": "CarWithin", "client": "default"])
+                self.sendJSON(["type": "hello", "version": 0, "role": "producer", "name": "飞Car", "client": "default"])
                 self.receive(candidate)
             case .failed(let error):
                 self.fail(CWL("CarLink 中继连接失败：{1}", [String(describing: error.localizedDescription)]))

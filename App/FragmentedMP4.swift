@@ -63,7 +63,7 @@ enum FragmentedMP4 {
 
         var mdhd = be32(0) + be32(0) + be32(timescale) + be32(0)
         mdhd.append(be16(0x55c4)); mdhd.append(be16(0))
-        let hdlr = be32(0) + Data("vide".utf8) + Data(count: 12) + Data("CarWithin\0".utf8)
+        let hdlr = be32(0) + Data("vide".utf8) + Data(count: 12) + Data("飞Car\0".utf8)
         let vmhd = be16(0) + be16(0) + be16(0) + be16(0)
         let url = fullBox("url ", flags: 1, body: Data())
         let dref = fullBox("dref", body: be32(1) + url)

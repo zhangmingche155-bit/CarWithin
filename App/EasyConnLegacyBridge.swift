@@ -65,7 +65,7 @@ final class EasyConnLegacyBridge: VideoFrameSource, @unchecked Sendable {
         }
         let config = LinkConfiguration(profileOverride: profile,
             phone: PhoneIdentity(phoneUUID: UUID().uuidString.lowercased(), phoneBrand: "Apple", phoneModel: phone.model,
-                                 phoneOsVersion: "35", bluetoothName: "CarWithin"),
+                                 phoneOsVersion: "35", bluetoothName: "飞Car"),
             localHost: localIP, dashHost: targetIP, maxReconnectAttempts: 0, framePullTimeout: 3)
         let network = SelectedNetwork(localIP: localIP, targetIP: targetIP, port: port)
         let engine = EasyConnLink(configuration: config, network: network, frameSource: self,

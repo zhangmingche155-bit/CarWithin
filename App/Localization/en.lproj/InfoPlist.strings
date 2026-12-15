@@ -1,7 +1,7 @@
-"NSBluetoothAlwaysUsageDescription" = "CarWithin uses Bluetooth for CarPlay, to pair with the Ninebot vehicle you select and start dashboard navigation, and to read real-time data from the ANT BMS you select.";
-"NSLocalNetworkUsageDescription" = "CarWithin needs access to your local network to receive CarPlay audio and video and, when you choose, send video or audio to receivers on the same network.";
-"NSLocationWhenInUseUsageDescription" = "CarWithin uses location access only to read the current Wi-Fi network name. It does not collect your location coordinates.";
-"NSMicrophoneUsageDescription" = "CarWithin uses the microphone to send Siri and call audio back to the iPhone.";
+"NSBluetoothAlwaysUsageDescription" = "飞Car uses Bluetooth for CarPlay, to pair with the Ninebot vehicle you select and start dashboard navigation, and to read real-time data from the ANT BMS you select.";
+"NSLocalNetworkUsageDescription" = "飞Car needs access to your local network to receive CarPlay audio and video and, when you choose, send video or audio to receivers on the same network.";
+"NSLocationWhenInUseUsageDescription" = "飞Car uses location access only to read the current Wi-Fi network name. It does not collect your location coordinates.";
+"NSMicrophoneUsageDescription" = "飞Car uses the microphone to send Siri and call audio back to the iPhone.";
 
 
 "NSPhotoLibraryAddUsageDescription" = "Add a payment QR code to Photos only when you choose to save it. The app does not read your photo library.";

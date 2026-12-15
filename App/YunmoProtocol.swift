@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Swift adaptation of MOTO-HUB YunmoProtocol.kt, 16b14b80065ef0a5d58af5c77cd4aa4965267df6.
 // Copyright (C) 2026 Vincenzo Buonomano and the MOTO-HUB contributors.
-// Adaptation: CarWithin contributors. See App/MOTO-HUB-LICENSE.txt and THIRD_PARTY_NOTICES.txt.
+// Adaptation: 飞Car contributors. See App/MOTO-HUB-LICENSE.txt and THIRD_PARTY_NOTICES.txt.
 import Foundation
 
 enum YunmoProtocol {

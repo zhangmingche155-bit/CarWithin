@@ -4,7 +4,7 @@ import AppIntents
 
 @available(iOS 16.0, *)
 struct OpenCarWithinIntent: AppIntent {
-    static let title: LocalizedStringResource = "打开 CarWithin"
+    static let title: LocalizedStringResource = "打开 飞Car"
     static let openAppWhenRun = true
 
     func perform() async throws -> some IntentResult {

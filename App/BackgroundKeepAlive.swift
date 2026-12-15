@@ -1,6 +1,6 @@
 import AVFoundation
 
-/// Keeps CarWithin running after the user leaves the app or locks the phone.
+/// Keeps 飞Car running after the user leaves the app or locks the phone.
 ///
 /// iOS suspends a backgrounded app about 10 seconds after it stops doing declared background
 /// work, which kills the CarPlay session, the browser receiver and every socket. CarPlay audio

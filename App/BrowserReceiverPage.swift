@@ -8,7 +8,7 @@ import Foundation
 ///   (A fixed "queue over 2 frames" rule fired constantly on head-unit hardware decoders, which
 ///   normally hold 3–5 frames, and made HTTPS stutter more than HTTP.) In automatic mode, repeated
 ///   skips switch this page to MSE for the rest of the browser session. Binary packets: 1 byte (1 = keyframe),
-///   8 bytes big-endian arrival time in CarWithin' monotonic µs, then the AVCC/HVCC sample.
+///   8 bytes big-endian arrival time in 飞Car' monotonic µs, then the AVCC/HVCC sample.
 /// - **MSE** (HTTP fallback): fMP4 over WebSocket. Binary messages start with one byte:
 ///   2 = init segment, 1 = keyframe fragment, 0 = dependent fragment. The SourceBuffer is only
 ///   trimmed up to a keyframe it still holds (removing the only IDR froze H.264), latency is kept
@@ -16,7 +16,7 @@ import Foundation
 ///
 /// Touch is sent as the full list of held fingers (`touches`), so pinch and rotate work.
 /// Errors and, with `?debug=1`, stats are reported back to the iPhone log.
-/// The page reports its pixel size, refresh rate and H.265 support (`display`) so CarWithin can
+/// The page reports its pixel size, refresh rate and H.265 support (`display`) so 飞Car can
 /// follow the head unit's screen, and `struggling` when playback keeps hitching.
 enum BrowserReceiverPage {
     /// Sent with hello/format. An open page from an older app build reloads itself,
@@ -36,7 +36,7 @@ enum BrowserReceiverPage {
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="icon" href="data:,">
-<title>CarWithin</title>
+<title>飞Car</title>
 <style>
 :root{color-scheme:dark}*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#05070b;color:#fff;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
 main{position:relative;width:100%;height:100%}video,canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;pointer-events:none}
@@ -55,7 +55,7 @@ main{position:relative;width:100%;height:100%}video,canvas{position:absolute;ins
 </style>
 </head>
 <body><main><video id="video" muted autoplay playsinline disablepictureinpicture disableremoteplayback></video><canvas id="view" hidden></canvas><canvas id="hold" hidden></canvas><div id="touch"></div></main>
-<div id="top"><div id="status" class="badge"><span class="dot"></span><span>正在连接 CarWithin…</span></div><div class="toolbar">
+<div id="top"><div id="status" class="badge"><span class="dot"></span><span>正在连接 飞Car…</span></div><div class="toolbar">
   <div class="actions"><a id="fast" class="chip" hidden>配置 HTTPS</a><button id="statsButton">统计</button><button id="full">全屏</button></div>
   <button id="enableAudio" hidden>开启声音</button>
 </div></div>
@@ -110,14 +110,14 @@ function hitch(reason){
 }
 const debug=/[?&]debug=1/.test(location.search);let debugTick=0,received=0;
 let ws=null,fmt=null,shown=false,receiverReady=false,attempt=0,retryTimer=0,firstFrameTimer=0,lastKeyRequest=0,idleTimer=0,bytesIn=0;
-// Clock sync with CarWithin (µs): offset = server − client, best of the lowest-RTT samples.
+// Clock sync with 飞Car (µs): offset = server − client, best of the lowest-RTT samples.
 let clockOffset=null,bestRtt=Infinity,bestAt=0,latencies=[];
 const nowUs=()=>performance.now()*1000;
 function setStatus(text,state=''){label.textContent=text;statusEl.classList.toggle('ok',state==='ok');statusEl.classList.toggle('bad',state==='bad')}
 function send(o){if(ws&&ws.readyState===1)ws.send(JSON.stringify(o))}
 function report(type,text){send({type,text:String(text).slice(0,300)})}
 // At most one request a second: every forced IDR is ~10× a normal frame, so asking faster than
-// the decoder recovers floods it with keyframes. CarWithin itself resends until one arrives.
+// the decoder recovers floods it with keyframes. 飞Car itself resends until one arrives.
 function askKey(reason){const now=performance.now();if(now-lastKeyRequest<1000)return;lastKeyRequest=now;send({type:'keyframe',reason})}
 function wake(){document.body.classList.remove('idle');clearTimeout(idleTimer);idleTimer=setTimeout(()=>{if(shown)document.body.classList.add('idle')},3000)}
 function holdFrame(){try{if(!useWebCodecs&&video.readyState>=2&&video.videoWidth){hold.width=video.videoWidth;hold.height=video.videoHeight;hold.getContext('2d').drawImage(video,0,0);hold.hidden=false}}catch(e){}}
@@ -306,7 +306,7 @@ viewerBytes[6]=(viewerBytes[6]&15)|64;viewerBytes[8]=(viewerBytes[8]&63)|128;
 const viewerHex=Array.from(viewerBytes,b=>b.toString(16).padStart(2,'0')).join('');
 const viewerID=viewerHex.replace(/^(........)(....)(....)(....)(............)$/,'$1-$2-$3-$4-$5');
 function connect(){
- setStatus('正在连接 CarWithin…');
+ setStatus('正在连接 飞Car…');
  socketOpenedAt=lastSocketMessageAt=performance.now();
  ws=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/stream`);ws.binaryType='arraybuffer';
  ws.onopen=()=>{
@@ -326,7 +326,7 @@ function onText(m){
   if(m.page!==PAGE_VERSION){location.reload();return}
   if(PERF[m.perf]){perfMode=m.perf;P=PERF[m.perf]}
   showTouches=!!m.showTouches;audioOffered=!!m.audio;ensureAudioPlayback();
-  // Plain HTTP cannot run WebCodecs; offer the HTTPS page when CarWithin serves one.
+  // Plain HTTP cannot run WebCodecs; offer the HTTPS page when 飞Car serves one.
   if(!canWebCodecs&&location.protocol==='http:'&&m.securePort>0){fastLink.href='/https-setup';fastLink.hidden=false}
   return}
  if(m.type==='pong'){
@@ -392,7 +392,7 @@ function configureWC(m){
   wcConfiguring=false;wcPending=[];
   if(tryMSE(m,'低延迟解码不可用'))return;
   report('error','WebCodecs 不可用：'+e.message);teardown();
-  setStatus(m.name==='H.265'?'此浏览器无法播放 H.265。请在 CarWithin 改用 H.264 后重启 CarPlay。':'此浏览器无法解码当前 H.264。请试用 720P、30 FPS，或更新车机浏览器。','bad');
+  setStatus(m.name==='H.265'?'此浏览器无法播放 H.265。请在 飞Car 改用 H.264 后重启 CarPlay。':'此浏览器无法解码当前 H.264。请试用 720P、30 FPS，或更新车机浏览器。','bad');
   retryTimer=setTimeout(()=>{retryTimer=0;boot()},15000);
  });
 }
@@ -503,7 +503,7 @@ function formatMSE(m){
  report('info',`${navigator.userAgent.slice(0,140)}；MSE ${m.codec} 支持=${ok}`);
  if(!ok){
   report('error',`不支持 ${mime}`);holdFrame();teardown();
-  setStatus(m.name==='H.265'?'此浏览器不支持 H.265。请在 CarWithin 改用 H.264 后重启 CarPlay。':'此浏览器不支持当前 H.264。请试用 720P、30 FPS，或更新车机浏览器。','bad');
+  setStatus(m.name==='H.265'?'此浏览器不支持 H.265。请在 飞Car 改用 H.264 后重启 CarPlay。':'此浏览器不支持当前 H.264。请试用 720P、30 FPS，或更新车机浏览器。','bad');
   // Retry slowly: once the iPhone switches codec this page recovers by itself.
   if(!retryTimer)retryTimer=setTimeout(()=>{retryTimer=0;boot()},15000);return}
  try{source=media.addSourceBuffer(mime)}catch(e){restart('无法创建解码器：'+e.message);return}
@@ -652,7 +652,7 @@ if(preference('localStorage','carplays.stats')==='1'||debug)statsEl.hidden=false
 if(!canWebCodecs&&location.protocol==='https:')report('info','HTTPS 页面但浏览器没有 WebCodecs，使用 MSE');
 
 // ---------- screen report ----------
-// Pixel size, refresh rate and hardware H.265 support, so CarWithin can size CarPlay to this
+// Pixel size, refresh rate and hardware H.265 support, so 飞Car can size CarPlay to this
 // screen. Sent on connect and again when the window settles after a resize (fullscreen, split).
 let refreshHz=0,h265Ok=null,resizeTimer=0;
 function measureRefresh(){

@@ -566,7 +566,7 @@ extension KoveConnection: CBCentralManagerDelegate {
         case .poweredOff:
             onLog("请打开 iPhone 蓝牙以连接凯越 800X")
         case .unauthorized:
-            onLog("请在系统设置中允许 CarWithin 使用蓝牙")
+            onLog("请在系统设置中允许 飞Car 使用蓝牙")
         default:
             onLog("凯越 800X 等待蓝牙状态恢复")
         }

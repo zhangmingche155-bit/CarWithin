@@ -2,7 +2,7 @@ import CoreMedia
 import Foundation
 
 /// Reverse TCP video transport for the experimental 7-inch preset.
-// Wire layout cross-checked against https://github.com/moonheart/tailg-cast and CarWithin issue #16.
+// Wire layout cross-checked against https://github.com/moonheart/tailg-cast and 飞Car issue #16.
 final class TailingSevenOutput {
     static let width = 1024
     static let height = 600
@@ -236,7 +236,7 @@ final class TailingSevenOutput {
             try send(0xee, 0xfd, payload: Data(#"{"msg_id":27,"func":"TUC","act":"GET"}"#.utf8))
             try send(1, 1)
             try send(1, 0x17, payload: Data([0, 0, 0, 2]))
-            try send(1, 0x0c, payload: fixedText("CarWithin", bytes: 256))
+            try send(1, 0x0c, payload: fixedText("飞Car", bytes: 256))
             let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
             timer.schedule(deadline: .now() + 2, repeating: 2)
             timer.setEventHandler {
@@ -254,7 +254,7 @@ final class TailingSevenOutput {
                 case (2, 1): try send(2, 1)
                 case (1, 1) where length == 0:
                     let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-                    try send(1, 2, payload: fixedText("CarWithin " + version, bytes: 128) +
+                    try send(1, 2, payload: fixedText("飞Car " + version, bytes: 128) +
                              Data(repeating: 0, count: 384))
                 case (1, 0x0e) where length == 0: try send(1, 0x0f, payload: Data([0, 0, 0, 7]))
                 case (1, 0x14) where length == 0: try send(1, 0x15, payload: Data([0, 0, 0, 2]))

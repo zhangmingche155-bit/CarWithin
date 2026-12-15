@@ -479,7 +479,7 @@ final class EylinkOutput {
         private func noteLocalNetworkBlocked() {
             guard !reportedLocalNetworkHint else { return }
             reportedLocalNetworkHint = true
-            onLog("本地网络可能被系统拦截（errno \(EPERM)/\(ENETUNREACH)/\(ENETDOWN)）：请到 设置 → 隐私与安全性 → 本地网络 确认 CarWithin 已允许；iOS 18/26 有“已授权仍报错”的已知问题，可重启 iPhone 后再试。")
+            onLog("本地网络可能被系统拦截（errno \(EPERM)/\(ENETUNREACH)/\(ENETDOWN)）：请到 设置 → 隐私与安全性 → 本地网络 确认 飞Car 已允许；iOS 18/26 有“已授权仍报错”的已知问题，可重启 iPhone 后再试。")
         }
 
         private func handleOK(_ bytes: [UInt8]) {

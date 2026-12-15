@@ -2,130 +2,130 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Swift port of OpenXPlay-Stream kotlin/carlife (CarlifeFraming, Proto, CarlifeCrypto, CarlifeInput,
 // CarlifeSession, CarlifeOutput, ReceiverProfile). Experimental; see THIRD_PARTY_NOTICES.txt.
+// 飞Car: USB (ExternalAccessory) transport only; Wi-Fi discovery/TCP removed 2026-12-15.
 import Foundation
-import Network
+import ExternalAccessory
 import CryptoKit
 import CommonCrypto
 import Security
 import Darwin
 
-/// Sends the CarPlay picture to a head unit's CarLife app and takes its touches and keys back.
-///
-/// Wire roles follow the OpenXPlay relay: CarWithin listens on seven TCP ports (one per CarLife
-/// channel), announces itself with a one-byte UDP datagram to port 7999, and the head unit
-/// connects in. Video is H.264 Annex-B on channel 2. CarLife carries no audio: sound stays on the
-/// iPhone and reaches the car over its Bluetooth link.
+/// Sends the CarPlay picture to a head unit's CarLife app over USB and takes touches/keys back.
+/// The head unit exposes protocol com.baidu.CarLifeVehicleProtocol; one EASession carries all
+/// CarLife channels, each packet prefixed with an 8-byte outer header (channel in byte 3,
+/// big-endian inner length in bytes 4...7) followed by the usual CarLife framed message.
+/// Video is H.264 Annex-B on channel 2. Sound stays on the iPhone / Bluetooth.
 final class CarLifeOutput {
-    static let ports: [UInt16] = [7240, 8240, 9240, 9241, 9242, 9340, 9440]
-    static let discoveryPort: UInt16 = 7999
-
-    private let queue = DispatchQueue(label: "CarWithin.carlife", qos: .userInitiated)
-    private var listeners: [NWListener] = []
+    static let protocolName = "com.baidu.CarLifeVehicleProtocol"
+    private let queue = DispatchQueue(label: "feicar.carlife", qos: .userInitiated)
     private var session: Session?
-    private var generation = UUID()
+    private var link: Link?
     private var running = false
-    private var targetAddress: String?
     private var videoWidth = 1280, videoHeight = 720, maxFPS = 30
     private var parameters = VideoParameterSets(codec: .h264)
     private var warnedCodec = false
-    private var discoverySocket: Int32 = -1
-    private var querySocket: Int32 = -1
-    private var queryReplies = 0
-    private var discoveryErrorLogged = false
     private var timer: DispatchSourceTimer?
+    private var observers: [NSObjectProtocol] = []
+    private var receiveBuffer = Data()
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
-    /// Every finger the head unit holds, normalized 0…1; an empty list releases them.
     var onTouches: (([TouchPoint]) -> Void)?
     var onControl: ((CarPlayControl) -> Void)?
     var onKeyframeRequest: ((String) -> Void)?
 
-    func start(targetAddress: String?, width: Int, height: Int, fps: Int) {
+    func start(width: Int, height: Int, fps: Int) {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopOnQueue()
             self.running = true
-            self.targetAddress = targetAddress.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
             self.videoWidth = width; self.videoHeight = height; self.maxFPS = max(1, min(60, fps))
-            let run = self.generation
-            self.listenForDiscoveryQueries()
-            for (index, port) in Self.ports.enumerated() { self.listen(port: port, channel: index + 1, run: run) }
+            let center = NotificationCenter.default
+            self.observers = [
+                center.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: nil) { [weak self] _ in
+                    self?.queue.async { self?.connectIfPossible() }
+                },
+                center.addObserver(forName: .EAAccessoryDidDisconnect, object: nil, queue: nil) { [weak self] _ in
+                    self?.queue.async { self?.accessoryDisconnected() }
+                },
+            ]
+            EAAccessoryManager.shared().registerForLocalNotifications()
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + 0.2, repeating: 1)
-            var ticks = 0
+            timer.schedule(deadline: .now() + 1, repeating: 1)
             timer.setEventHandler { [weak self] in
-                guard let self, self.generation == run else { return }
-                self.receiveDiscoveryQueries()
-                self.session?.tick()
-                self.checkSession()
-                if ticks == 15, self.session == nil {
-                    self.log("CarLife: no TCP callback after 15 s; UDP 8999 ready replies: \(self.queryReplies). Verify receiver CarLife mode and hotspot connection.")
-                }
-                // Announce every 2 s until a head unit has authenticated.
-                if ticks % 2 == 0, self.session?.authenticated != true { self.discover() }
-                ticks += 1
+                guard let self, self.running else { return }
+                self.session?.tick(); self.checkSession()
+                if self.link == nil { self.connectIfPossible() }
             }
             timer.resume(); self.timer = timer
-            self.state(CWL("CarLife：正在等待车机连接（端口 {1}）", [String(describing: Self.ports[0])]))
+            self.state(CWL("CarLife：等待 USB 连接车机（请用数据线连接并打开车机 CarLife）"))
+            self.connectIfPossible()
         }
     }
 
     func append(_ accessUnit: Data, codec: VideoCodec) {
         queue.async { [weak self] in self?.appendOnQueue(accessUnit, codec: codec) }
     }
-
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
 
-    // MARK: Listeners
+    // MARK: USB accessory
 
-    private func listen(port: UInt16, channel: Int, run: UUID) {
-        let tcp = NWProtocolTCP.Options(); tcp.noDelay = true; tcp.enableKeepalive = true
-        let parameters = NWParameters(tls: nil, tcp: tcp)
-        parameters.allowLocalEndpointReuse = true
-        guard let endpointPort = NWEndpoint.Port(rawValue: port),
-              let listener = try? NWListener(using: parameters, on: endpointPort) else {
-            log(CWL("CarLife 端口 {1} 无法监听", [String(describing: port)])); return
+    private func connectIfPossible() {
+        guard running, link == nil else { return }
+        guard let accessory = EAAccessoryManager.shared().connectedAccessories.first(where: {
+            $0.protocolStrings.contains(Self.protocolName)
+        }) else { return }
+        guard let eaSession = EASession(accessory: accessory, forProtocol: Self.protocolName) else {
+            log("CarLife USB: EASession 创建失败（\(accessory.name)）"); return
         }
-        listener.stateUpdateHandler = { [weak self] state in
-            guard let self, self.generation == run else { return }
-            if case .failed(let error) = state { self.log(CWL("CarLife 端口 {1} 监听失败：{2}", [String(describing: port), String(describing: error.localizedDescription)])) }
+        let name = accessory.name.isEmpty ? CWL("车机") : accessory.name
+        log("CarLife USB accessory connected: \(name) protocols=\(accessory.protocolStrings)")
+        let newLink = Link(session: eaSession)
+        link = newLink
+        receiveBuffer = Data()
+        parameters = VideoParameterSets(codec: .h264)
+        let newSession = makeSession(peer: name)
+        session = newSession
+        for channel in 1...7 { newSession.attach(newLink, channel: channel) }
+        newLink.onData = { [weak self] data in
+            guard let self, self.link === newLink else { return }
+            self.receiveBuffer.append(data)
+            self.drainReceiveBuffer(session: newSession, link: newLink)
         }
-        listener.newConnectionHandler = { [weak self] connection in
-            guard let self, self.generation == run else { connection.cancel(); return }
-            self.accept(connection, channel: channel)
+        newLink.onEnd = { [weak self] reason in
+            guard let self, self.link === newLink else { return }
+            self.ended(newSession, reason: reason)
         }
-        listener.start(queue: queue)
-        listeners.append(listener)
+        newLink.open()
+        state(CWL("CarLife：USB 已连接车机，正在认证"))
     }
 
-    private func accept(_ connection: NWConnection, channel: Int) {
-        let peer: String
-        if case .hostPort(let host, _) = connection.endpoint { peer = "\(host)".split(separator: "%").first.map(String.init) ?? "\(host)" }
-        else { peer = CWL("车机") }
-        if let existing = session, existing.peer != peer {
-            // One head unit at a time.
-            connection.cancel(); return
-        }
-        log("CarLife TCP channel \(channel) connected from \(peer)")
-        let link = Link(connection: connection, channel: channel)
-        if session == nil || (channel == 1 && session?.ownsChannel(1) == true) {
-            // A new control socket always starts a new authenticated lifetime.
-            session?.close(reason: CWL("控制连接被替换"))
-            parameters = VideoParameterSets(codec: .h264)
-            session = makeSession(peer: peer)
-        }
-        guard let session else { connection.cancel(); return }
-        session.attach(link)
-        connection.stateUpdateHandler = { [weak self, weak session, weak link] state in
-            guard let self, let session, let link else { return }
-            switch state {
-            case .ready: self.receive(link, session: session)
-            case .failed, .cancelled: self.ended(session, link: link, reason: CWL("连接已断开"))
-            default: break
+    private func accessoryDisconnected() {
+        guard let session else { link = nil; return }
+        ended(session, reason: CWL("USB 已断开"))
+    }
+
+    private func drainReceiveBuffer(session: Session, link: Link) {
+        while receiveBuffer.count >= 8 {
+            let bytes = [UInt8](receiveBuffer.prefix(8))
+            let channel = Int(bytes[3])
+            let length = Int(UInt32(bytes[4]) << 24 | UInt32(bytes[5]) << 16 | UInt32(bytes[6]) << 8 | UInt32(bytes[7]))
+            guard (1...7).contains(channel), length >= 0, length <= CarLifeFraming.maximumMessageBytes else {
+                log("CarLife USB: 外层帧头无效 channel=\(channel) length=\(length)，断开")
+                ended(session, reason: CWL("协议错误")); return
+            }
+            guard receiveBuffer.count >= 8 + length else { return }
+            var inner = Data(receiveBuffer[(receiveBuffer.startIndex + 8)..<(receiveBuffer.startIndex + 8 + length)])
+            receiveBuffer.removeFirst(8 + length)
+            do {
+                while let message = try CarLifeFraming.take(from: &inner, channel: channel) {
+                    try session.receive(message)
+                    guard self.session === session else { return }
+                }
+            } catch {
+                ended(session, reason: CWL("协议错误：{1}", [String(describing: error.localizedDescription)])); return
             }
         }
-        connection.start(queue: queue)
     }
 
     private func makeSession(peer: String) -> Session {
@@ -138,38 +138,19 @@ final class CarLifeOutput {
         return session
     }
 
-    private func receive(_ link: Link, session: Session) {
-        link.connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self, weak session, weak link] data, _, complete, error in
-            guard let self, let session, let link, self.session === session, session.owns(link) else { return }
-            if let data { link.buffer.append(data) }
-            do {
-                while let message = try CarLifeFraming.take(from: &link.buffer, channel: link.channel) {
-                    try session.receive(message)
-                    guard self.session === session else { return }
-                }
-            } catch {
-                session.close(reason: CWL("协议错误：{1}", [String(describing: error.localizedDescription)]))
-                self.ended(session, link: link, reason: nil); return
-            }
-            if complete || error != nil { self.ended(session, link: link, reason: CWL("车机关闭了连接")); return }
-            self.receive(link, session: session)
-        }
-    }
-
-    private func ended(_ session: Session, link: Link, reason: String?) {
-        link.connection.cancel()
-        guard self.session === session, session.owns(link) || !session.active else { return }
+    private func ended(_ session: Session, reason: String?) {
+        guard self.session === session else { return }
         session.close(reason: reason ?? CWL("会话结束"))
         self.session = nil
+        link?.cancel(); link = nil
+        receiveBuffer = Data()
         parameters = VideoParameterSets(codec: .h264)
-        if running { state(CWL("CarLife：已断开，正在等待车机重新连接")) }
+        if running { state(CWL("CarLife：已断开，等待 USB 重新连接车机")) }
     }
 
     private func checkSession() {
         guard let session, let failure = session.transportFailure() else { return }
-        session.close(reason: failure)
-        self.session = nil
-        state(CWL("CarLife：{1}，正在等待车机重新连接", [String(describing: failure)]))
+        ended(session, reason: failure)
     }
 
     // MARK: Video
@@ -192,147 +173,14 @@ final class CarLifeOutput {
         session.video(picture: picture, keyframe: keyframe, parameterSets: parameters.ordered)
     }
 
-    // MARK: Discovery
-
-    /// One byte to UDP 7999 makes a listening head unit connect back. Broadcast needs the multicast
-    /// entitlement on iOS, which a development build may lack, so the local subnet is also swept by
-    /// unicast (at most 254 tiny datagrams every 2 s).
-    private func discover() {
-        if discoverySocket < 0 {
-            let fd = socket(AF_INET, SOCK_DGRAM, 0)
-            guard fd >= 0 else { return }
-            var on: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, socklen_t(MemoryLayout<Int32>.size))
-            _ = fcntl(fd, F_SETFL, O_NONBLOCK)
-            discoverySocket = fd
-        }
-        var targets: [String] = []
-        if let targetAddress { targets = [targetAddress] }
-        else {
-            targets.append("255.255.255.255")
-            for network in Self.localNetworks() {
-                targets.append(network.broadcast)
-                targets.append(contentsOf: network.hosts)
-            }
-        }
-        var failures = 0, lastError: Int32 = 0
-        for target in targets {
-            var address = sockaddr_in()
-            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); address.sin_family = sa_family_t(AF_INET)
-            address.sin_port = Self.discoveryPort.bigEndian
-            guard inet_pton(AF_INET, target, &address.sin_addr) == 1 else { continue }
-            var byte: UInt8 = 1
-            let sent = withUnsafePointer(to: &address) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    sendto(discoverySocket, &byte, 1, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-            if sent < 0 { failures += 1; lastError = errno }
-        }
-        if failures > 0, !discoveryErrorLogged {
-            discoveryErrorLogged = true
-            log(CWL("CarLife 发现包有 {1}/{2} 个发送失败（errno {3}）；广播在 iOS 上可能被限制，仍会逐个地址发送。找不到车机时请填写车机 IP", [String(describing: failures), String(describing: targets.count), String(describing: lastError)]))
-        }
-    }
-
-    // Some receivers query the phone on UDP 8999 instead of reacting to the 7999 beacon.
-    // Kept on the session queue so restart/stop cannot race a receive on a reused descriptor.
-    private func listenForDiscoveryQueries() {
-        let fd = socket(AF_INET, SOCK_DGRAM, 0)
-        guard fd >= 0 else { log("CarLife UDP 8999 socket failed: \(errno)"); return }
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = UInt16(8999).bigEndian
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard result == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
-            let failure = errno; close(fd)
-            log("CarLife UDP 8999 listen failed: \(failure)"); return
-        }
-        querySocket = fd
-        log("CarLife discovery: UDP 8999 listening; UDP 7999 beacon enabled")
-    }
-
-    private func receiveDiscoveryQueries() {
-        guard querySocket >= 0 else { return }
-        // Bound the work per tick even when another device floods this port.
-        for _ in 0..<32 {
-            var address = sockaddr_in()
-            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-            var bytes = [UInt8](repeating: 0, count: 2048)
-            let count = withUnsafeMutablePointer(to: &address) { pointer in
-                pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    recvfrom(querySocket, &bytes, bytes.count, 0, $0, &length)
-                }
-            }
-            guard count >= 0 else { return }
-            guard let host = inet_ntoa(address.sin_addr) else { continue }
-            let peer = String(cString: host)
-            let allowed = targetAddress.map { $0 == peer }
-                ?? Self.localNetworks().contains { $0.hosts.contains(peer) }
-            guard allowed else { continue }
-            let text = String(decoding: bytes.prefix(count), as: UTF8.self)
-            guard text.contains("carlifehost") else { continue }
-            // Do not bounce ready responses between two phone-side implementations.
-            if let json = try? JSONSerialization.jsonObject(with: Data(bytes.prefix(count))) as? [String: Any],
-               json["status"] as? String == "ready" { continue }
-            let reply = Data("{\"carlifehost\":\"carlife\",\"status\":\"ready\"}".utf8)
-            let sent = reply.withUnsafeBytes { data in
-                withUnsafePointer(to: &address) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        sendto(querySocket, data.baseAddress, data.count, 0, $0, length)
-                    }
-                }
-            }
-            queryReplies += 1
-            if queryReplies == 1 || queryReplies % 30 == 0 {
-                log("CarLife discovery query from \(peer):\(UInt16(bigEndian: address.sin_port)); ready reply \(sent == reply.count ? "sent" : "failed")")
-            }
-        }
-    }
-
-    private struct LocalNetwork { let broadcast: String; let hosts: [String] }
-    private static func localNetworks() -> [LocalNetwork] {
-        var first: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&first) == 0 else { return [] }
-        defer { freeifaddrs(first) }
-        var result: [LocalNetwork] = []
-        var current = first
-        while let entry = current {
-            defer { current = entry.pointee.ifa_next }
-            let name = String(cString: entry.pointee.ifa_name)
-            guard name.hasPrefix("en") || name.hasPrefix("bridge"),
-                  entry.pointee.ifa_flags & UInt32(IFF_UP) != 0,
-                  let address = entry.pointee.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
-                  let mask = entry.pointee.ifa_netmask else { continue }
-            let ip = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
-            let netmask = mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
-            // Sweep only /24 or smaller networks.
-            guard netmask >= 0xFFFF_FF00, netmask != 0xFFFF_FFFF else { continue }
-            let network = ip & netmask, broadcast = network | ~netmask
-            func text(_ value: UInt32) -> String { "\(value >> 24).\((value >> 16) & 255).\((value >> 8) & 255).\(value & 255)" }
-            let hosts = (network + 1 ..< broadcast).filter { $0 != ip }.map(text)
-            result.append(LocalNetwork(broadcast: text(broadcast), hosts: hosts))
-        }
-        return result
-    }
-
-    // MARK: Lifecycle
-
     private func stopOnQueue() {
-        generation = UUID(); running = false
+        running = false
         timer?.cancel(); timer = nil
-        listeners.forEach { $0.cancel() }; listeners.removeAll()
+        observers.forEach { NotificationCenter.default.removeObserver($0) }; observers = []
         session?.close(reason: CWL("CarPlay 已停止")); session = nil
+        link?.cancel(); link = nil
+        receiveBuffer = Data()
         parameters = VideoParameterSets(codec: .h264); warnedCodec = false
-        if discoverySocket >= 0 { close(discoverySocket); discoverySocket = -1 }
-        discoveryErrorLogged = false
-        if querySocket >= 0 { close(querySocket); querySocket = -1 }
-        queryReplies = 0
     }
 
     private func log(_ message: String) { onLog?(message) }
@@ -340,35 +188,106 @@ final class CarLifeOutput {
         onLog?(message)
         DispatchQueue.main.async { [weak self] in self?.onState?(message) }
     }
-
-    deinit {
-        if discoverySocket >= 0 { close(discoverySocket) }
-        if querySocket >= 0 { close(querySocket) }
-    }
 }
 
-// MARK: - Transport link
+// MARK: - USB transport link
 
-private final class Link {
-    let connection: NWConnection
-    let channel: Int
-    var buffer = Data()
-    var pendingBytes = 0
-    /// Last time a write completed (or the first write started); detects stalled sockets.
-    var progressAt = DispatchTime.now()
-    init(connection: NWConnection, channel: Int) { self.connection = connection; self.channel = channel }
+/// One EASession multiplexing every CarLife channel. Stream delegate runs on its own run loop
+/// thread; all callbacks are re-dispatched to the CarLifeOutput queue by the owner closures.
+private final class Link: NSObject, StreamDelegate {
+    private let eaSession: EASession
+    private var thread: Thread?
+    private var outBuffer = Data()
+    private let lock = NSLock()
+    private var cancelled = false
+    var onData: ((Data) -> Void)?
+    var onEnd: ((String) -> Void)?
+    private(set) var pendingBytes = 0
+    private var progressAt = DispatchTime.now()
 
-    func write(_ data: Data) {
-        if pendingBytes == 0 { progressAt = .now() }
-        pendingBytes += data.count
-        connection.send(content: data, completion: .contentProcessed { [weak self] error in
-            guard let self else { return }
-            self.pendingBytes = max(0, self.pendingBytes - data.count)
-            self.progressAt = .now()
-            if error != nil { self.connection.cancel() }
-        })
+    init(session: EASession) { eaSession = session }
+
+    func open() {
+        let thread = Thread { [weak self] in
+            guard let self, let input = self.eaSession.inputStream, let output = self.eaSession.outputStream else {
+                self?.onEnd?(CWL("USB 通道打开失败")); return
+            }
+            input.delegate = self; output.delegate = self
+            input.schedule(in: .current, forMode: .default)
+            output.schedule(in: .current, forMode: .default)
+            input.open(); output.open()
+            while !self.isCancelled {
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.5))
+            }
+            input.close(); output.close()
+            input.remove(from: .current, forMode: .default)
+            output.remove(from: .current, forMode: .default)
+        }
+        thread.name = "feicar.carlife.usb"
+        self.thread = thread
+        thread.start()
     }
-    var stalled: Bool { pendingBytes > 0 && DispatchTime.now().uptimeNanoseconds - progressAt.uptimeNanoseconds > 4_000_000_000 }
+
+    private var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+
+    func write(_ data: Data, channel: Int) {
+        var packet = Data(capacity: 8 + data.count)
+        packet.append(contentsOf: [0, 0, 0, UInt8(channel)])
+        let length = UInt32(data.count)
+        packet.append(contentsOf: [UInt8(length >> 24), UInt8((length >> 16) & 255),
+                                   UInt8((length >> 8) & 255), UInt8(length & 255)])
+        packet.append(data)
+        lock.lock()
+        if outBuffer.isEmpty { progressAt = .now() }
+        outBuffer.append(packet)
+        pendingBytes = outBuffer.count
+        lock.unlock()
+        drain()
+    }
+
+    private func drain() {
+        guard let output = eaSession.outputStream else { return }
+        lock.lock(); defer { lock.unlock() }
+        while !outBuffer.isEmpty, output.hasSpaceAvailable {
+            let written = outBuffer.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return output.write(base.assumingMemoryBound(to: UInt8.self), maxLength: outBuffer.count)
+            }
+            if written > 0 {
+                outBuffer.removeFirst(written)
+                pendingBytes = outBuffer.count
+                progressAt = .now()
+            } else { break }
+        }
+    }
+
+    func cancel() {
+        lock.lock(); cancelled = true; outBuffer = Data(); pendingBytes = 0; lock.unlock()
+    }
+
+    var stalled: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return pendingBytes > 0 && DispatchTime.now().uptimeNanoseconds - progressAt.uptimeNanoseconds > 4_000_000_000
+    }
+
+    func stream(_ stream: Stream, handle eventCode: Stream.Event) {
+        switch eventCode {
+        case .hasBytesAvailable:
+            guard let input = stream as? InputStream else { return }
+            var bytes = [UInt8](repeating: 0, count: 256 * 1024)
+            let count = input.read(&bytes, maxLength: bytes.count)
+            if count > 0 { onData?(Data(bytes.prefix(count))) }
+            else if count < 0 { onEnd?(CWL("USB 读取失败")) }
+        case .hasSpaceAvailable:
+            drain()
+        case .endEncountered:
+            onEnd?(CWL("车机关闭了 USB 连接"))
+        case .errorOccurred:
+            onEnd?(CWL("USB 连接出错"))
+        default:
+            break
+        }
+    }
 }
 
 // MARK: - Framing
@@ -622,11 +541,8 @@ private final class Session {
         self.peer = peer; self.width = width; self.height = height; self.maxFPS = maxFPS; fps = maxFPS
     }
 
-    func attach(_ link: Link) {
-        channels.updateValue(link, forKey: link.channel)?.connection.cancel()
-        if link.channel == 1 { log?(CWL("车机 {1} 已连接", [String(describing: peer)])) }
-    }
-    func owns(_ link: Link) -> Bool { channels[link.channel] === link }
+    func attach(_ link: Link, channel: Int) { channels[channel] = link }
+    func owns(_ link: Link) -> Bool { channels.values.contains { $0 === link } }
     func ownsChannel(_ channel: Int) -> Bool { channels[channel] != nil }
 
     func receive(_ wire: CarLifeMessage) throws {
@@ -662,7 +578,7 @@ private final class Session {
         case 98380:
             try require(authAccepted, "unexpected_phase")
             established(reason: CWL("认证通过"))
-            let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 5)]
+            let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 1)]
             var writer = CarLifeProtoWriter().number(1, Int64(flags.count))
             for (key, value) in flags { writer = writer.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
             send(1, 65617, writer.data)
@@ -794,7 +710,7 @@ private final class Session {
         guard active, let link = channels[channel] else { return false }
         do {
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload), encrypt: true)
-            link.write(try CarLifeFraming.encode(message))
+            link.write(try CarLifeFraming.encode(message), channel: channel)
             lastSent = .now()
             return true
         } catch {
@@ -887,7 +803,7 @@ private final class Session {
         guard active else { return }
         active = false
         log?(CWL("会话结束：{1}（已发送 {2} 帧）", [String(describing: reason), String(describing: framesSent)]))
-        channels.values.forEach { $0.connection.cancel() }
+        Set(channels.values.map(ObjectIdentifier.init)).count; channels.values.first?.cancel()
         channels.removeAll()
         releaseTouches()
     }

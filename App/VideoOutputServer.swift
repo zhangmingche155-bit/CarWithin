@@ -56,7 +56,7 @@ final class VideoOutputServer {
             if case .hostPort(let host, _) = connection.endpoint { peer = "\(host)" } else { peer = CWL("未知设备") }
         }
     }
-    /// One cached access unit; `arrivalUs` is when CarWithin received it (monotonic µs).
+    /// One cached access unit; `arrivalUs` is when 飞Car received it (monotonic µs).
     private struct Frame { let annexB: Data; let sample: Data; let keyframe: Bool; let arrivalUs: UInt64 }
 
     /// Simultaneous viewers (browser or raw). Extra viewers get 503.
@@ -366,7 +366,7 @@ final class VideoOutputServer {
         default: content = ("text/html; charset=utf-8", LocalTLSIdentity.setupPage(root: root, port: port))
         }
         sendHTTP(status: "200 OK", contentType: content.0, body: content.1, to: client.connection,
-                 attachment: path == "/carwithin.crt" ? "CarWithin-HTTPS.crt" : nil) { [weak self, weak client] in
+                 attachment: path == "/carwithin.crt" ? "飞Car-HTTPS.crt" : nil) { [weak self, weak client] in
             guard let self, let client else { return }; self.close(client, reason: nil)
         }
     }
@@ -428,7 +428,7 @@ final class VideoOutputServer {
             }
             client.webCodecs = webCodecs
             client.usesAudioClock = browserAudio && object["audioClock"] as? Bool == true
-            sendJSON(["type": "status", "text": CWL("已连接 CarWithin，正在等待关键帧")], to: client)
+            sendJSON(["type": "status", "text": CWL("已连接 飞Car，正在等待关键帧")], to: client)
             replayGOP(to: client)
         case "audio":
             client.wantsAudio = client.usesAudioClock && object["enabled"] as? Bool == true
@@ -481,7 +481,7 @@ final class VideoOutputServer {
             let decoder = object["decoder"] as? String == "webcodecs" ? "WebCodecs" : "MSE"
             onStruggling?(client.peer, "\(decoder) \(reason)")
         case "ping":
-            // Clock sync: the page estimates the offset to CarWithin's clock for end-to-end latency.
+            // Clock sync: the page estimates the offset to 飞Car's clock for end-to-end latency.
             var reply: [String: Any] = ["type": "pong", "s": Double(Self.nowUs())]
             if let t0 = object["t0"] as? Double, t0.isFinite { reply["t0"] = t0 }
             sendJSON(reply, to: client)

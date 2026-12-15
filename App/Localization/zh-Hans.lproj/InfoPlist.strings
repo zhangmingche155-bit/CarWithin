@@ -1,7 +1,7 @@
-"NSBluetoothAlwaysUsageDescription" = "CarWithin 使用蓝牙连接 CarPlay 设备、配对所选九号车辆并开启仪表导航，以及读取已选 ANT BMS 的电池状态。";
-"NSLocalNetworkUsageDescription" = "CarWithin 需要访问本地网络，以接收 CarPlay 音视频，并在你选择时把画面或声音发送给局域网接收设备。";
-"NSLocationWhenInUseUsageDescription" = "CarWithin 仅使用定位权限读取当前 Wi-Fi 名称，不会收集位置坐标。";
-"NSMicrophoneUsageDescription" = "CarWithin 需要使用麦克风，将 Siri 和通话语音传回 iPhone。";
+"NSBluetoothAlwaysUsageDescription" = "飞Car 使用蓝牙连接 CarPlay 设备、配对所选九号车辆并开启仪表导航，以及读取已选 ANT BMS 的电池状态。";
+"NSLocalNetworkUsageDescription" = "飞Car 需要访问本地网络，以接收 CarPlay 音视频，并在你选择时把画面或声音发送给局域网接收设备。";
+"NSLocationWhenInUseUsageDescription" = "飞Car 仅使用定位权限读取当前 Wi-Fi 名称，不会收集位置坐标。";
+"NSMicrophoneUsageDescription" = "飞Car 需要使用麦克风，将 Siri 和通话语音传回 iPhone。";
 
 
 "NSPhotoLibraryAddUsageDescription" = "仅在你选择保存收款码时，将图片添加到相册，不读取相册内容。";

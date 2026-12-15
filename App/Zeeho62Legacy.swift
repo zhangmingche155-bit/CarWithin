@@ -3,7 +3,7 @@ import CoreImage
 import Foundation
 import VideoToolbox
 
-// Original CarWithin v1.0.3 6.2-inch stack, isolated from SE+ adaptations.
+// Original 飞Car v1.0.3 6.2-inch stack, isolated from SE+ adaptations.
 // The connection and media negotiation stay in the original 6.2-inch stack.
 enum Zeeho62Legacy {
     /// Owned by the receiver queue. Every attempt gets a new legacy session and fresh codec state.

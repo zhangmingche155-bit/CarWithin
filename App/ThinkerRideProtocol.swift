@@ -14,7 +14,7 @@ enum ThinkerRideProtocol {
     }
     static var handshake: Data {
         var out = Data([1, 1, 0, 0, 0, 0, 1, 0x17, 0, 0, 0, 4, 0, 0, 0, 2, 1, 0x12, 0, 0, 1, 0])
-        let name = Data("CarWithin".utf8); out.append(name); out.append(Data(repeating: 0, count: 256 - name.count))
+        let name = Data("飞Car".utf8); out.append(name); out.append(Data(repeating: 0, count: 256 - name.count))
         out.append(contentsOf: [1, 0x0e, 0, 0, 0, 0, 1, 0x11, 0, 0, 0, 0]); return out
     }
     static func videoHeader(width: Int, height: Int) -> Data {

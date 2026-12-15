@@ -44,7 +44,7 @@ final class ThinkerRideBLE: NSObject, CBCentralManagerDelegate, CBPeripheralDele
     private func beginScan() {
         guard !stopped, scanRequested else { return }
         guard central.state == .poweredOn else {
-            if central.state != .unknown && central.state != .resetting { fail(CWL("请开启蓝牙并允许 CarWithin 使用蓝牙。")) }; return
+            if central.state != .unknown && central.state != .resetting { fail(CWL("请开启蓝牙并允许 飞Car 使用蓝牙。")) }; return
         }
         if let selected, let p = central.retrievePeripherals(withIdentifiers: [selected]).first {
             connectPeripheral(p); return
