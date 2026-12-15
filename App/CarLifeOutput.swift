@@ -12,7 +12,7 @@ import Darwin
 
 /// Sends the CarPlay picture to a head unit's CarLife app over USB and takes touches/keys back.
 /// The head unit exposes protocol com.baidu.CarLifeVehicleProtocol; one EASession carries all
-/// CarLife channels, each packet prefixed with an 8-byte outer header (channel in byte 3,
+/// CarLife channels, each packet prefixed with an 8-byte outer header (channel in byte 0,
 /// big-endian inner length in bytes 4...7) followed by the usual CarLife framed message.
 /// Video is H.264 Annex-B on channel 2. Sound stays on the iPhone / Bluetooth.
 final class CarLifeOutput {
@@ -110,7 +110,7 @@ final class CarLifeOutput {
             }
         }
         newLink.open()
-        state(CWL("CarLife：USB 已连接车机，正在认证"))
+        state(CWL("CarLife：USB 已连接车机，握手中"))
     }
 
     private func accessoryDisconnected() {
@@ -121,11 +121,11 @@ final class CarLifeOutput {
     private func drainReceiveBuffer(session: Session, link: Link) {
         while receiveBuffer.count >= 8 {
             let bytes = [UInt8](receiveBuffer.prefix(8))
-            let channel = Int(bytes[3])
+            let channel = Int(bytes[0])
             let length = Int(UInt32(bytes[4]) << 24 | UInt32(bytes[5]) << 16 | UInt32(bytes[6]) << 8 | UInt32(bytes[7]))
             guard (1...7).contains(channel), length >= 0, length <= CarLifeFraming.maximumMessageBytes else {
-                log("CarLife USB: 外层帧头无效 channel=\(channel) length=\(length)，断开")
-                ended(session, reason: CWL("协议错误")); return
+                log("CarLife USB: 外层帧头无效 channel=\(channel) length=\(length) 首字节=\(bytes.map { String(format: "%02x", $0) }.joined(separator: " "))，丢弃缓冲等待重同步")
+                receiveBuffer = Data(); publishDiag(); return
             }
             guard receiveBuffer.count >= 8 + length else { return }
             var inner = Data(receiveBuffer[(receiveBuffer.startIndex + 8)..<(receiveBuffer.startIndex + 8 + length)])
@@ -258,7 +258,7 @@ private final class Link: NSObject, StreamDelegate {
 
     func write(_ data: Data, channel: Int) {
         var packet = Data(capacity: 8 + data.count)
-        packet.append(contentsOf: [0, 0, 0, UInt8(channel)])
+        packet.append(contentsOf: [UInt8(channel), 0, 0, 0])
         let length = UInt32(data.count)
         packet.append(contentsOf: [UInt8(length >> 24), UInt8((length >> 16) & 255),
                                    UInt8((length >> 8) & 255), UInt8(length & 255)])
@@ -321,7 +321,7 @@ private final class Link: NSObject, StreamDelegate {
 
 // MARK: - Framing
 
-struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data }
+struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data; var frameType: Int = 3 }
 
 enum CarLifeError: LocalizedError {
     case protocolViolation(String)
@@ -343,7 +343,7 @@ enum CarLifeFraming {
         var data = Data(capacity: header + message.payload.count)
         if header == 8 {
             try require(message.payload.count <= 65535, "invalid_payload_length")
-            data.appendBE(UInt16(message.payload.count)); data.appendBE(UInt16(0))
+            data.appendBE(UInt16(message.payload.count)); data.appendBE(UInt16(truncatingIfNeeded: message.frameType))
         } else {
             data.appendBE(UInt32(message.payload.count)); data.appendBE(UInt32(0))
         }
@@ -539,11 +539,12 @@ private final class Session {
     let peer: String
     private(set) var active = true
     private(set) var authenticated = false
-    var diagStep: String { authenticated ? "已认证" : authAccepted ? "认证已接受" : authAnswered ? "已回认证" : deviceSent ? "已发设备信息" : profile != nil ? "已回版本" : "等车机首包" }
+    var diagStep: String { (authenticated ? "已建立会话" : deviceSent ? "已发设备信息" : profile != nil ? "已回版本" : "等车机首包") + (lastCommand >= 0 ? "，末命令 0x" + String(lastCommand, radix: 16) : "") }
     private var channels: [Int: Link] = [:]
     private let crypto = CarLifeCrypto()
     private var profile: Profile?
     private var deviceSent = false, authAnswered = false, authAccepted = false
+    private var lastCommand = -1
     private var streaming = false
     private var encryptionRequested = false
     private let width: Int, height: Int, maxFPS: Int
@@ -578,20 +579,37 @@ private final class Session {
     func receive(_ wire: CarLifeMessage) throws {
         guard active else { return }
         let message = try crypto.transform(wire, encrypt: false)
+        lastCommand = message.id & 0xffff
         guard profile != nil || message.id == 98305 else { return }
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
         switch message.id {
         case 98305:
-            try require(profile == nil, "unexpected_phase")
-            let payload = try proto()
-            guard let major = payload.number(1), let selected = Profile(major: major) else {
-                log?(CWL("车机协议版本不受支持（{1}）", [String(describing: payload.number(1).map(String.init) ?? CWL("无"))]))
-                throw CarLifeError.protocolViolation("version_mismatch")
+            // Wired (USB) handshake as reverse-engineered from Crelay: no MD5 authentication.
+            // Reply version-match, then immediately device info and two empty control frames.
+            let payload = try? proto()
+            let major = payload?.number(1) ?? 0
+            profile = Profile(major: major) ?? .current
+            log?(CWL("协议版本 {1}.{2}", [String(describing: major), String(describing: payload?.number(2) ?? 0)]))
+            send(1, 65538, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
+            sendDevice()
+            send(1, 65627)
+            send(1, 65560)
+            authenticated = true
+            onState?(CWL("CarLife：车机 {1} 已连接，握手中", [String(describing: peer)]))
+        case 98371:
+            // Head unit requests capability declaration + module list (Crelay wired flow).
+            send(1, 65604, CarLifeProtoWriter().number(1, 1)
+                .bytes(2, CarLifeProtoWriter().number(1, 0).number(2, 1).data).data)
+            send(1, 65611, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
+            send(1, 65617, Data(), frameType: 1)
+            var modules = CarLifeProtoWriter()
+            for moduleID: Int64 in [4, 3, 2] {
+                modules = modules.bytes(2, CarLifeProtoWriter().number(1, moduleID)
+                    .bytes(2, CarLifeProtoWriter().number(1, 1).number(2, 0).data).data)
             }
-            profile = selected
-            log?(CWL("协议版本 {1}.{2}，{3}", [String(describing: major), String(describing: payload.number(2) ?? 0), String(describing: selected == .legacy ? CWL("3.x 车机") : CWL("4.x 车机"))]))
-            send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, major).data)
-            onState?(CWL("CarLife：车机 {1} 已连接，正在认证", [String(describing: peer)]))
+            send(1, 65574, modules.data)
+            send(1, 65585)
+            established(reason: CWL("能力声明已发送"))
         case 98343, 98307:
             sendDevice()
         case 98376:
@@ -613,12 +631,7 @@ private final class Session {
             for (key, value) in flags { writer = writer.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
             send(1, 65617, writer.data)
         case 98386:
-            let wantsEncryption = try proto().messages(2).contains { $0.text(1) == "CONTENT_ENCRYPTION" && $0.number(2) == 1 }
-            if wantsEncryption, !encryptionRequested, !crypto.active {
-                encryptionRequested = true
-                log?(CWL("车机要求内容加密"))
-                send(1, 65642)
-            }
+            log?(CWL("车机功能列表已收到"))
         case 98411:
             try require(authenticated && !crypto.active, "unexpected_phase")
             guard let key = try proto().text(1) else { throw CarLifeError.protocolViolation("malformed_protobuf") }
@@ -645,6 +658,7 @@ private final class Session {
             send(encoderChannel, 65544, CarLifeProtoWriter().number(1, Int64(width)).number(2, Int64(height)).number(3, Int64(fps)).data)
         case 98313:
             try require(authenticated, "unexpected_phase")
+            send(1, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data)
             streaming = true; waitingForKeyframe = true
             onState?(CWL("CarLife：车机已请求画面，正在等待关键帧"))
             requestKeyframe(CWL("车机请求画面"))
@@ -674,8 +688,15 @@ private final class Session {
 
     private func sendDevice() {
         guard !deviceSent else { return }
-        send(1, 65540, CarLifeProtoWriter().text(1, "Android").text(4, Self.brand).text(14, Self.model)
-            .text(20, Self.sdk).text(24, "4.0.0").data)
+        var system = utsname(); uname(&system)
+        let machine = withUnsafeBytes(of: &system.machine) { raw in
+            String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        send(1, 65540, CarLifeProtoWriter().text(1, "iOS").text(4, "iOS").text(7, "iPhone")
+            .text(14, machine.isEmpty ? "iPhone" : machine)
+            .text(36, "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)")
+            .text(38, "TempMDToken123").data)
         deviceSent = true
     }
 
@@ -736,10 +757,10 @@ private final class Session {
     }
 
     @discardableResult
-    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data()) -> Bool {
+    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), frameType: Int = 3) -> Bool {
         guard active, let link = channels[channel] else { return false }
         do {
-            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload), encrypt: true)
+            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: frameType), encrypt: true)
             link.write(try CarLifeFraming.encode(message), channel: channel)
             lastSent = .now()
             return true
