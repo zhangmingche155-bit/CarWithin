@@ -3715,9 +3715,6 @@ extension ReceiverViewController {
                     }) { [unowned self] in self.diagnosticsPage() }
                 ]),
                 SettingsSection(CWL("关于"), [
-                    .externalLink(CWL("反馈与建议"), icon: ("bubble.left.and.bubble.right.fill", .systemBlue)) {
-                        UIApplication.shared.open(URL(string: "https://v.wjx.cn/vm/e5IX6eZ.aspx")!)
-                    },
                     .page(CWL("关于"), icon: ("info.circle.fill", .systemGray)) { [unowned self] in self.aboutPage() }
                 ])
             ]
