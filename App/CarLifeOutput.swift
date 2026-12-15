@@ -27,6 +27,9 @@ final class CarLifeOutput {
     private var timer: DispatchSourceTimer?
     private var observers: [NSObjectProtocol] = []
     private var receiveBuffer = Data()
+    private var rxBytes = 0
+    private var firstRxHex = ""
+    private var lastState = ""
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
@@ -82,19 +85,29 @@ final class CarLifeOutput {
         log("CarLife USB accessory connected: \(name) protocols=\(accessory.protocolStrings)")
         let newLink = Link(session: eaSession)
         link = newLink
-        receiveBuffer = Data()
+        receiveBuffer = Data(); rxBytes = 0; firstRxHex = ""
         parameters = VideoParameterSets(codec: .h264)
         let newSession = makeSession(peer: name)
         session = newSession
         for channel in 1...7 { newSession.attach(newLink, channel: channel) }
         newLink.onData = { [weak self] data in
-            guard let self, self.link === newLink else { return }
-            self.receiveBuffer.append(data)
-            self.drainReceiveBuffer(session: newSession, link: newLink)
+            self?.queue.async {
+                guard let self, self.link === newLink else { return }
+                if self.rxBytes == 0 {
+                    self.firstRxHex = data.prefix(24).map { String(format: "%02x", $0) }.joined(separator: " ")
+                    self.log("CarLife USB 首包 \(data.count) 字节: \(self.firstRxHex)")
+                }
+                self.rxBytes += data.count
+                self.receiveBuffer.append(data)
+                self.drainReceiveBuffer(session: newSession, link: newLink)
+                self.publishDiag()
+            }
         }
         newLink.onEnd = { [weak self] reason in
-            guard let self, self.link === newLink else { return }
-            self.ended(newSession, reason: reason)
+            self?.queue.async {
+                guard let self, self.link === newLink else { return }
+                self.ended(newSession, reason: reason)
+            }
         }
         newLink.open()
         state(CWL("CarLife：USB 已连接车机，正在认证"))
@@ -185,8 +198,19 @@ final class CarLifeOutput {
 
     private func log(_ message: String) { onLog?(message) }
     private func state(_ message: String) {
+        lastState = message
         onLog?(message)
-        DispatchQueue.main.async { [weak self] in self?.onState?(message) }
+        publishDiag()
+    }
+    /// State line plus wire diagnostics, so a screenshot shows where the handshake stopped.
+    private func publishDiag() {
+        var text = lastState
+        if link != nil {
+            text += "\n诊断：已收 \(rxBytes) 字节"
+            if !firstRxHex.isEmpty { text += "，首包 \(firstRxHex)" }
+            if let session { text += "，步骤 \(session.diagStep)" }
+        }
+        DispatchQueue.main.async { [weak self] in self?.onState?(text) }
     }
 }
 
@@ -197,6 +221,7 @@ final class CarLifeOutput {
 private final class Link: NSObject, StreamDelegate {
     private let eaSession: EASession
     private var thread: Thread?
+    private var streamRunLoop: CFRunLoop?
     private var outBuffer = Data()
     private let lock = NSLock()
     private var cancelled = false
@@ -212,6 +237,7 @@ private final class Link: NSObject, StreamDelegate {
             guard let self, let input = self.eaSession.inputStream, let output = self.eaSession.outputStream else {
                 self?.onEnd?(CWL("USB 通道打开失败")); return
             }
+            self.streamRunLoop = CFRunLoopGetCurrent()
             input.delegate = self; output.delegate = self
             input.schedule(in: .current, forMode: .default)
             output.schedule(in: .current, forMode: .default)
@@ -242,7 +268,10 @@ private final class Link: NSObject, StreamDelegate {
         outBuffer.append(packet)
         pendingBytes = outBuffer.count
         lock.unlock()
-        drain()
+        if let runLoop = streamRunLoop {
+            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in self?.drain() }
+            CFRunLoopWakeUp(runLoop)
+        } else { drain() }
     }
 
     private func drain() {
@@ -502,7 +531,7 @@ private final class CarLifeCrypto {
 private final class Session {
     /// 3.x receivers (protocol 1) neither challenge nor accept parameter sets on every keyframe.
     private enum Profile { case legacy, current
-        init?(major: Int64) { switch major { case 1: self = .legacy; case 3, 4: self = .current; default: return nil } }
+        init?(major: Int64) { switch major { case 1: self = .legacy; case 0, 3, 4: self = .current; default: return nil } }
     }
     // Device information the auth hash is computed over; kept equal to the OpenXPlay relay.
     private static let brand = "OpenXPlay", model = "Relay", sdk = "1"
@@ -510,6 +539,7 @@ private final class Session {
     let peer: String
     private(set) var active = true
     private(set) var authenticated = false
+    var diagStep: String { authenticated ? "已认证" : authAccepted ? "认证已接受" : authAnswered ? "已回认证" : deviceSent ? "已发设备信息" : profile != nil ? "已回版本" : "等车机首包" }
     private var channels: [Int: Link] = [:]
     private let crypto = CarLifeCrypto()
     private var profile: Profile?
@@ -578,7 +608,7 @@ private final class Session {
         case 98380:
             try require(authAccepted, "unexpected_phase")
             established(reason: CWL("认证通过"))
-            let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 1)]
+            let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 2)]
             var writer = CarLifeProtoWriter().number(1, Int64(flags.count))
             for (key, value) in flags { writer = writer.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
             send(1, 65617, writer.data)
