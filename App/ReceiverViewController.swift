@@ -611,8 +611,6 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private var updateTimer: Timer?
     private weak var updateSheet: UIViewController?
     private var updateSheetAutomatic = false
-    private static let projectURL = URL(string: "https://github.com/xmz28/CarWithin")!
-    private static let releasesURL = projectURL.appendingPathComponent("releases")
     private var lines: [String] = []
     private let logClock: DateFormatter = {
         let formatter = DateFormatter()
@@ -3533,9 +3531,6 @@ extension ReceiverViewController {
 
     private func aboutLinks() -> [SettingsRow] {
         [
-            .externalLink(CWL("GitHub 项目"), icon: ("chevron.left.forwardslash.chevron.right", .systemIndigo)) {
-                UIApplication.shared.open(Self.projectURL)
-            },
             .action(CWL("检查更新"), icon: ("arrow.clockwise.circle.fill", .systemBlue), detail: { [unowned self] in
                 self.checkingForUpdates ? CWL("检查中…") : nil
             }) { [unowned self] in self.checkForUpdates() },
