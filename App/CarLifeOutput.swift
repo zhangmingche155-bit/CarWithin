@@ -240,10 +240,14 @@ private final class Link: NSObject, StreamDelegate {
     private(set) var pendingBytes = 0
     /// Bytes the output stream actually accepted; proves writes leave the app.
     private(set) var txBytes = 0
+    /// Bytes handed to write() (enqueued), vs txBytes actually accepted by the stream.
+    private(set) var enqueuedBytes = 0
+    private var outEvents = 0
+    private var spaceEvents = 0
     private var progressAt = DispatchTime.now()
     private(set) var streamDiag = "未打开"
     private var writeFailures = 0
-    private var lastWriteResult = 0
+    private var lastWriteResult = Int.min  // Int.min = never written yet
 
     init(session: EASession) { eaSession = session }
 
@@ -259,6 +263,9 @@ private final class Link: NSObject, StreamDelegate {
             input.open(); output.open()
             while !self.isCancelled {
                 RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.5))
+                // Fallback pump: EASession does not always re-fire hasSpaceAvailable
+                // after a partial/zero write, so retry the queue twice a second.
+                self.drain()
             }
             input.close(); output.close()
             input.remove(from: .current, forMode: .default)
@@ -286,6 +293,7 @@ private final class Link: NSObject, StreamDelegate {
         if outQueue.isEmpty { progressAt = .now() }
         outQueue.append(packet)
         pendingBytes += packet.count
+        enqueuedBytes += packet.count
         lock.unlock()
         if let runLoop = streamRunLoop {
             CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in self?.drain() }
@@ -331,9 +339,15 @@ private final class Link: NSObject, StreamDelegate {
 
     func stream(_ stream: Stream, handle eventCode: Stream.Event) {
         let kind = stream is InputStream ? "入" : "出"
-        if eventCode == .openCompleted || eventCode == .errorOccurred || eventCode == .endEncountered {
-            streamDiag = "\(kind)流事件 \(eventCode.rawValue) status=\(stream.streamStatus.rawValue) err=\(String(describing: stream.streamError)) 写失败×\(writeFailures) 末写ret=\(lastWriteResult)"
+        if stream is OutputStream {
+            outEvents += 1
+            if eventCode == .hasSpaceAvailable { spaceEvents += 1 }
         }
+        // Refresh on every event: the old code only updated on open/error/end, so the
+        // screenshot showed the stale initial 末写ret=0 from input-open time even
+        // though hundreds of bytes had since been accepted by the output stream.
+        let lastWrite = lastWriteResult == Int.min ? "未写" : "\(lastWriteResult)"
+        streamDiag = "\(kind)流事件 \(eventCode.rawValue) status=\(stream.streamStatus.rawValue) err=\(String(describing: stream.streamError)) 出流事件×\(outEvents) 空间事件×\(spaceEvents) 入队 \(enqueuedBytes) 实写 \(txBytes) 写失败×\(writeFailures) 末写ret=\(lastWrite)"
         switch eventCode {
         case .hasBytesAvailable:
             guard let input = stream as? InputStream else { return }
@@ -343,6 +357,8 @@ private final class Link: NSObject, StreamDelegate {
             else if count < 0 { onEnd?(CWL("USB 读取失败")) }
         case .hasSpaceAvailable:
             drain()
+        case .openCompleted:
+            if stream is OutputStream { drain() }
         case .endEncountered:
             onEnd?(CWL("车机关闭了 USB 连接"))
         case .errorOccurred:
