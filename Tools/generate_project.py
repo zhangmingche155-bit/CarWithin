@@ -2,6 +2,11 @@
 """Generate an Xcode project with the local EasyConn core package for the native iPad/Catalyst app."""
 import pathlib, hashlib, json, os, plistlib, subprocess
 root = pathlib.Path(__file__).resolve().parents[1]
+# 飞Car icon: decode base64-staged AppIcon (binary cannot be pushed via connector).
+_icon_b64 = root / 'App/Assets.xcassets/AppIcon.appiconset/AppIcon.png.b64'
+if _icon_b64.exists():
+    import base64 as _b64
+    (root / 'App/Assets.xcassets/AppIcon.appiconset/AppIcon.png').write_bytes(_b64.b64decode(_icon_b64.read_text()))
 project = root / 'TDSCarKit.xcodeproj'; project.mkdir(exist_ok=True)
 # Keep local signing choices when regenerating an existing project. Explicit environment
 # overrides also allow fresh checkouts to be configured without editing generated files.
