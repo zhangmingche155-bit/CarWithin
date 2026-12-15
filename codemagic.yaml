@@ -1,0 +1,35 @@
+# Codemagic build for the CR-V trim of CarWithin (unsigned IPA).
+# Mirrors .github/workflows/build-unsigned-ipa.yml; GitHub macOS runners
+# were repeatedly unavailable, so this is the fallback builder.
+workflows:
+  crv-unsigned-ipa:
+    name: Build unsigned IPA (CR-V)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+    scripts:
+      - name: Show Xcode version
+        script: xcodebuild -version
+      - name: Generate Xcode project
+        script: python3 Tools/generate_project.py
+      - name: Build (unsigned)
+        script: |
+          set -o pipefail
+          xcodebuild -project TDSCarKit.xcodeproj -scheme TDSCarKit \
+            -configuration Debug -sdk iphoneos \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -derivedDataPath build/source 2>&1 | tee build.log
+      - name: Package IPA
+        script: |
+          APP=$(find build/source/Build/Products -maxdepth 2 -name 'TDSCarKit.app' | head -1)
+          echo "App: $APP"
+          test -n "$APP"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry CarWithin-CRV-unsigned.ipa Payload
+          ls -lh CarWithin-CRV-unsigned.ipa
+    artifacts:
+      - CarWithin-CRV-unsigned.ipa
+      - build.log
