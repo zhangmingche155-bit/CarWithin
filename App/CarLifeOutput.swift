@@ -32,6 +32,12 @@ final class CarLifeOutput {
     private var firstRxHex = ""
     private var lastState = ""
     private var accessoryDiag = ""
+    /// USB11: session-lifecycle diagnostics. Crelay stores the accessory and
+    /// compares connectionID in its disconnect handler; we previously ignored
+    /// it, so a re-enumerated head unit (new connectionID) could never get a
+    /// fresh EASession while the stale link was still set.
+    private var accessoryConnectionID: UInt = 0
+    private var sessionCreateCount = 0
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
@@ -42,6 +48,15 @@ final class CarLifeOutput {
     func start(width: Int, height: Int, fps: Int) {
         queue.async { [weak self] in
             guard let self else { return }
+            // USB11: Crelay's start is guarded (already-started returns early).
+            // Tearing down and recreating the EASession on every CarPlay start
+            // raced the old streams' async close, so the head unit could stay
+            // bound to the first session while we wrote to a later one.
+            if self.running {
+                self.videoWidth = width; self.videoHeight = height; self.maxFPS = max(1, min(60, fps))
+                self.connectIfPossible()
+                return
+            }
             self.stopOnQueue()
             self.running = true
             self.videoWidth = width; self.videoHeight = height; self.maxFPS = max(1, min(60, fps))
@@ -50,8 +65,9 @@ final class CarLifeOutput {
                 center.addObserver(forName: .EAAccessoryDidConnect, object: nil, queue: nil) { [weak self] _ in
                     self?.queue.async { self?.connectIfPossible() }
                 },
-                center.addObserver(forName: .EAAccessoryDidDisconnect, object: nil, queue: nil) { [weak self] _ in
-                    self?.queue.async { self?.accessoryDisconnected() }
+                center.addObserver(forName: .EAAccessoryDidDisconnect, object: nil, queue: nil) { [weak self] note in
+                    let disconnectedID = (note.userInfo?[EAAccessoryKey] as? EAAccessory)?.connectionID
+                    self?.queue.async { self?.accessoryDisconnected(connectionID: disconnectedID) }
                 },
             ]
             EAAccessoryManager.shared().registerForLocalNotifications()
@@ -59,8 +75,10 @@ final class CarLifeOutput {
             timer.schedule(deadline: .now() + 1, repeating: 1)
             timer.setEventHandler { [weak self] in
                 guard let self, self.running else { return }
-                self.session?.tick(); self.checkSession(); self.publishDiag()
-                if self.link == nil { self.connectIfPossible() }
+                self.session?.tick(); self.checkSession(); self.link?.pump(); self.publishDiag()
+                // Poll also when linked: connectIfPossible rebuilds the
+                // session if the accessory re-enumerated (new connectionID).
+                self.connectIfPossible()
             }
             timer.resume(); self.timer = timer
             self.state(CWL("CarLife：等待 USB 连接车机（请用数据线连接并打开车机 CarLife）"))
@@ -76,15 +94,27 @@ final class CarLifeOutput {
     // MARK: USB accessory
 
     private func connectIfPossible() {
-        guard running, link == nil else { return }
+        guard running else { return }
         guard let accessory = EAAccessoryManager.shared().connectedAccessories.first(where: {
             $0.protocolStrings.contains(Self.protocolName)
         }) else { return }
+        if link != nil {
+            // Same accessory instance: keep the one session. A changed
+            // connectionID means the head unit re-enumerated; the old
+            // EASession is stale even if no disconnect/stream-end arrived,
+            // so tear it down synchronously before creating the new one.
+            guard accessory.connectionID != accessoryConnectionID else { return }
+            log("CarLife USB: connectionID \(accessoryConnectionID)→\(accessory.connectionID)，重建 EASession")
+            if let session { ended(session, reason: CWL("USB 重新枚举")) }
+            else { link?.cancel(); link = nil }
+        }
         guard let eaSession = EASession(accessory: accessory, forProtocol: Self.protocolName) else {
             log("CarLife USB: EASession 创建失败（\(accessory.name)）"); return
         }
+        sessionCreateCount += 1
+        accessoryConnectionID = accessory.connectionID
         let name = accessory.name.isEmpty ? CWL("车机") : accessory.name
-        accessoryDiag = "配件 \(name)/\(accessory.manufacturer)/\(accessory.modelNumber) 协议串 \(accessory.protocolStrings.joined(separator: ","))"
+        accessoryDiag = "配件 \(name)/\(accessory.manufacturer)/\(accessory.modelNumber) 协议串 \(accessory.protocolStrings.joined(separator: ",")) 会话创建×\(sessionCreateCount) connID \(accessoryConnectionID)"
         log("CarLife USB accessory connected: \(name) protocols=\(accessory.protocolStrings)")
         let newLink = Link(session: eaSession)
         link = newLink
@@ -116,8 +146,14 @@ final class CarLifeOutput {
         state(CWL("CarLife：USB 已连接车机，握手中"))
     }
 
-    private func accessoryDisconnected() {
-        guard let session else { link = nil; return }
+    private func accessoryDisconnected(connectionID: UInt?) {
+        // Crelay compares connectionIDs: an unrelated accessory disconnecting
+        // must not kill the head-unit session. Unknown ID keeps old behavior.
+        if let connectionID, link != nil, connectionID != accessoryConnectionID {
+            log("CarLife USB: 忽略无关配件断开 connID \(connectionID)（当前 \(accessoryConnectionID)）")
+            return
+        }
+        guard let session else { link?.cancel(); link = nil; return }
         ended(session, reason: CWL("USB 已断开"))
     }
 
@@ -216,6 +252,8 @@ final class CarLifeOutput {
             if let session { text += "，步骤 \(session.diagStep)" }
             if !accessoryDiag.isEmpty { text += "，\(accessoryDiag)" }
             if let link { text += "，流 \(link.streamDiag)" }
+        } else if sessionCreateCount > 0 {
+            text += "\n诊断：会话创建×\(sessionCreateCount) connID \(accessoryConnectionID)"
         }
         DispatchQueue.main.async { [weak self] in self?.onState?(text) }
     }
@@ -223,12 +261,15 @@ final class CarLifeOutput {
 
 // MARK: - USB transport link
 
-/// One EASession multiplexing every CarLife channel. Stream delegate runs on its own run loop
-/// thread; all callbacks are re-dispatched to the CarLifeOutput queue by the owner closures.
+/// One EASession multiplexing every CarLife channel. USB11: streams are
+/// scheduled on the main run loop in common modes, exactly as Crelay does
+/// (setDelegate → scheduleInRunLoop:mainRunLoop forMode:common → open).
+/// The previous dedicated-thread run loop plus cross-thread drain() calls
+/// violated NSStream's single-thread rule: writes could be accepted by the
+/// stream object yet never reach the accessory. All stream access now
+/// happens on the main thread; owner closures re-dispatch to the queue.
 private final class Link: NSObject, StreamDelegate {
     private let eaSession: EASession
-    private var thread: Thread?
-    private var streamRunLoop: CFRunLoop?
     private var outQueue: [Data] = []
     /// TX outer-header variant for the on-car A/B rotation (see Session):
     /// 0 = channel in byte 0, 1 = big-endian channel + echo HU reserved bytes,
@@ -257,28 +298,20 @@ private final class Link: NSObject, StreamDelegate {
     init(session: EASession) { eaSession = session }
 
     func open() {
-        let thread = Thread { [weak self] in
-            guard let self, let input = self.eaSession.inputStream, let output = self.eaSession.outputStream else {
-                self?.onEnd?(CWL("USB 通道打开失败")); return
+        // No first frame is sent on open: Crelay also waits for the head
+        // unit's version packet before writing anything.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isCancelled,
+                  let input = self.eaSession.inputStream, let output = self.eaSession.outputStream else {
+                if self?.isCancelled == false { self?.onEnd?(CWL("USB 通道打开失败")) }
+                return
             }
-            self.streamRunLoop = CFRunLoopGetCurrent()
             input.delegate = self; output.delegate = self
-            input.schedule(in: .current, forMode: .default)
-            output.schedule(in: .current, forMode: .default)
+            input.schedule(in: .main, forMode: .common)
+            output.schedule(in: .main, forMode: .common)
             input.open(); output.open()
-            while !self.isCancelled {
-                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.5))
-                // Fallback pump: EASession does not always re-fire hasSpaceAvailable
-                // after a partial/zero write, so retry the queue twice a second.
-                self.drain()
-            }
-            input.close(); output.close()
-            input.remove(from: .current, forMode: .default)
-            output.remove(from: .current, forMode: .default)
+            self.drain()
         }
-        thread.name = "feicar.carlife.usb"
-        self.thread = thread
-        thread.start()
     }
 
     private var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
@@ -306,14 +339,20 @@ private final class Link: NSObject, StreamDelegate {
         pendingBytes += packet.count
         enqueuedBytes += packet.count
         lock.unlock()
-        if let runLoop = streamRunLoop {
-            CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in self?.drain() }
-            CFRunLoopWakeUp(runLoop)
-        } else { drain() }
+        // Stream writes only on the main thread (its run loop's thread).
+        if Thread.isMainThread { drain() }
+        else { DispatchQueue.main.async { [weak self] in self?.drain() } }
+    }
+
+    /// Fallback pump (owner timer, 1s): EASession does not always re-fire
+    /// hasSpaceAvailable after a partial/zero write.
+    func pump() {
+        if Thread.isMainThread { drain() }
+        else { DispatchQueue.main.async { [weak self] in self?.drain() } }
     }
 
     private func drain() {
-        guard let output = eaSession.outputStream else { return }
+        guard Thread.isMainThread, !isCancelled, let output = eaSession.outputStream else { return }
         lock.lock(); defer { lock.unlock() }
         // One outer packet per write() call: EASession may preserve write
         // boundaries, and the head unit may parse per packet, so never coalesce
@@ -341,6 +380,19 @@ private final class Link: NSObject, StreamDelegate {
 
     func cancel() {
         lock.lock(); cancelled = true; outQueue = []; pendingBytes = 0; lock.unlock()
+        // Close synchronously on the main thread (Crelay: close → remove
+        // from main run loop → delegate nil) so a replacement EASession is
+        // never created while the old streams are still closing.
+        let closeStreams = { [eaSession] in
+            for stream in [eaSession.inputStream, eaSession.outputStream] {
+                guard let stream else { continue }
+                stream.close()
+                stream.remove(from: .main, forMode: .common)
+                stream.delegate = nil
+            }
+        }
+        if Thread.isMainThread { closeStreams() }
+        else { DispatchQueue.main.sync(execute: closeStreams) }
     }
 
     var stalled: Bool {
