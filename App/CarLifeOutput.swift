@@ -212,6 +212,7 @@ final class CarLifeOutput {
         if link != nil {
             text += "\n诊断：已收 \(rxBytes) 字节，已发 \(link?.txBytes ?? 0) 字节，待发 \(link?.pendingBytes ?? 0) 字节"
             if !firstRxHex.isEmpty { text += "，首包 \(firstRxHex)" }
+            if let link, !link.firstTxHex.isEmpty { text += "，首发 \(link.firstTxHex)" }
             if let session { text += "，步骤 \(session.diagStep)" }
             if !accessoryDiag.isEmpty { text += "，\(accessoryDiag)" }
             if let link { text += "，流 \(link.streamDiag)" }
@@ -233,6 +234,10 @@ private final class Link: NSObject, StreamDelegate {
     /// 0 = channel in byte 0, 1 = big-endian channel + echo HU reserved bytes,
     /// 2 = channel in byte 0 + echo, 3 = big-endian channel, reserved 0 (USB6 format).
     var txVariant = 0
+    /// Outer-header mode for handshake rotation: 0 normal (BE channel, len=inner),
+    /// 1 len=inner+8 (includes outer header), 2 no outer header, 3 len=payload only.
+    var outerMode = 0
+    private(set) var firstTxHex = ""
     private let lock = NSLock()
     private var cancelled = false
     var onData: ((Data) -> Void)?
@@ -280,15 +285,21 @@ private final class Link: NSObject, StreamDelegate {
 
     func write(_ data: Data, channel: Int) {
         var packet = Data(capacity: 8 + data.count)
-        if txVariant == 0 || txVariant == 2 {
-            packet.append(contentsOf: [UInt8(channel), 0, 0, 0])
-        } else {
+        if outerMode != 2 {
             packet.append(contentsOf: [0, 0, 0, UInt8(channel)])
+            let length: UInt32
+            switch outerMode {
+            case 1: length = UInt32(data.count + 8)
+            case 3: length = UInt32(max(0, data.count - 8))
+            default: length = UInt32(data.count)
+            }
+            packet.append(contentsOf: [UInt8(length >> 24), UInt8((length >> 16) & 255),
+                                       UInt8((length >> 8) & 255), UInt8(length & 255)])
         }
-        let length = UInt32(data.count)
-        packet.append(contentsOf: [UInt8(length >> 24), UInt8((length >> 16) & 255),
-                                   UInt8((length >> 8) & 255), UInt8(length & 255)])
         packet.append(data)
+        if firstTxHex.isEmpty {
+            firstTxHex = packet.prefix(24).map { String(format: "%02x", $0) }.joined(separator: " ")
+        }
         lock.lock()
         if outQueue.isEmpty { progressAt = .now() }
         outQueue.append(packet)
@@ -616,7 +627,8 @@ private final class Session {
     private var txVariant = 0
     private var txVariantLocked = false
     private var lastReserved = 0
-    static let txVariantNames = ["E仅版本匹配", "F匹配+设备信息", "G全量连发", "H匹配带版本字段"]
+    static let txVariantNames = ["E仅版本匹配", "F匹配+设备信息", "G全量连发", "H匹配带版本字段",
+                                 "I外层长含头", "J无外层头", "K外层长仅载荷", "L匹配+设备+鉴权结果"]
     private var heartbeatCounter: Int64 = 0
     private var pendingKeyframe: (picture: [Data], parameterSets: [Data])?
     private var streaming = false
@@ -674,8 +686,12 @@ private final class Session {
                 // sequence), 1 match+device, 2 full burst (USB7), 3 match with
                 // protocol-version field only. Outer header fixed big-endian
                 // reserved-0 (spec + symmetric with HU RX) for all strategies.
-                txVariant = (versionPackets - 1) % 4
-                channels.values.forEach { $0.txVariant = 3 }
+                txVariant = (versionPackets - 1) % 8
+                // USB9 evidence: writes reach the HU (enqueued==written, space events
+                // normal) yet every strategy E-H is ignored. Untested variables:
+                // outer length semantics / no outer header / auth-result early.
+                let mode = [0, 0, 0, 0, 1, 2, 3, 0][txVariant]
+                channels.values.forEach { $0.txVariant = 3; $0.outerMode = mode }
             }
             if versionPackets > 1 {
                 deviceSent = false; authAnswered = false; authAccepted = false; streaming = false
@@ -689,11 +705,18 @@ private final class Session {
                 sendDevice()
             case 3:
                 send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, major).data)
-            default:
+            case 2:
                 send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 2).data)
                 sendDevice()
                 send(1, 65563)
                 send(1, 65560)
+            case 7:
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 0).data)
+                sendDevice()
+                send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
+            default: // 4,5,6 outer-header variants: match + device
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
+                sendDevice()
             }
             authenticated = true
             onState?(CWL("CarLife：车机 {1} 已连接，握手中", [String(describing: peer)]))
@@ -887,7 +910,9 @@ private final class Session {
     private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), frameType: Int = 0) -> Bool {
         guard active, let link = channels[channel] else { return false }
         do {
-            let reserved = (txVariant == 1 || txVariant == 2) && (channel == 1 || channel == 6) ? lastReserved : frameType
+            // Reserved bytes always 0 (public spec). USB8 strategies F/G echoed the
+            // HU reserved bytes unintentionally via the reused txVariant variable.
+            let reserved = frameType
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: reserved), encrypt: true)
             link.write(try CarLifeFraming.encode(message), channel: channel)
             if sentHistory.last != id { sentHistory.append(id); if sentHistory.count > 32 { sentHistory.removeFirst() } }
