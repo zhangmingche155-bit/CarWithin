@@ -31,6 +31,7 @@ final class CarLifeOutput {
     private var rxBytes = 0
     private var firstRxHex = ""
     private var lastState = ""
+    private var accessoryDiag = ""
 
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
@@ -83,6 +84,7 @@ final class CarLifeOutput {
             log("CarLife USB: EASession 创建失败（\(accessory.name)）"); return
         }
         let name = accessory.name.isEmpty ? CWL("车机") : accessory.name
+        accessoryDiag = "配件 \(name)/\(accessory.manufacturer)/\(accessory.modelNumber) 协议串 \(accessory.protocolStrings.joined(separator: ","))"
         log("CarLife USB accessory connected: \(name) protocols=\(accessory.protocolStrings)")
         let newLink = Link(session: eaSession)
         link = newLink
@@ -211,6 +213,8 @@ final class CarLifeOutput {
             text += "\n诊断：已收 \(rxBytes) 字节，已发 \(link?.txBytes ?? 0) 字节，待发 \(link?.pendingBytes ?? 0) 字节"
             if !firstRxHex.isEmpty { text += "，首包 \(firstRxHex)" }
             if let session { text += "，步骤 \(session.diagStep)" }
+            if !accessoryDiag.isEmpty { text += "，\(accessoryDiag)" }
+            if let link { text += "，流 \(link.streamDiag)" }
         }
         DispatchQueue.main.async { [weak self] in self?.onState?(text) }
     }
@@ -237,6 +241,9 @@ private final class Link: NSObject, StreamDelegate {
     /// Bytes the output stream actually accepted; proves writes leave the app.
     private(set) var txBytes = 0
     private var progressAt = DispatchTime.now()
+    private(set) var streamDiag = "未打开"
+    private var writeFailures = 0
+    private var lastWriteResult = 0
 
     init(session: EASession) { eaSession = session }
 
@@ -299,12 +306,17 @@ private final class Link: NSObject, StreamDelegate {
                 return output.write(base.assumingMemoryBound(to: UInt8.self), maxLength: packet.count)
             }
             if written > 0 {
+                lastWriteResult = written
                 txBytes += written
                 pendingBytes -= written
                 progressAt = .now()
                 if written == packet.count { outQueue.removeFirst() }
                 else { outQueue[0] = Data(packet.dropFirst(written)); break }
-            } else { break }
+            } else {
+                lastWriteResult = written; writeFailures += 1
+                streamDiag = "写失败×\(writeFailures) ret=\(written) err=\(String(describing: output.streamError)) status=\(output.streamStatus.rawValue) space=\(output.hasSpaceAvailable)"
+                break
+            }
         }
     }
 
@@ -318,6 +330,10 @@ private final class Link: NSObject, StreamDelegate {
     }
 
     func stream(_ stream: Stream, handle eventCode: Stream.Event) {
+        let kind = stream is InputStream ? "入" : "出"
+        if eventCode == .openCompleted || eventCode == .errorOccurred || eventCode == .endEncountered {
+            streamDiag = "\(kind)流事件 \(eventCode.rawValue) status=\(stream.streamStatus.rawValue) err=\(String(describing: stream.streamError)) 写失败×\(writeFailures) 末写ret=\(lastWriteResult)"
+        }
         switch eventCode {
         case .hasBytesAvailable:
             guard let input = stream as? InputStream else { return }
@@ -567,7 +583,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，发送格式 \(Self.txVariantNames[txVariant])\(txVariantLocked ? "（已锁定）" : "")"
+        text += "，握手策略 \(Self.txVariantNames[txVariant])\(txVariantLocked ? "（已锁定）" : "")"
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
@@ -584,7 +600,7 @@ private final class Session {
     private var txVariant = 0
     private var txVariantLocked = false
     private var lastReserved = 0
-    static let txVariantNames = ["B通道首字节", "C大端+回显保留", "D首字节+回显保留", "A大端保留0"]
+    static let txVariantNames = ["E仅版本匹配", "F匹配+设备信息", "G全量连发", "H匹配带版本字段"]
     private var heartbeatCounter: Int64 = 0
     private var pendingKeyframe: (picture: [Data], parameterSets: [Data])?
     private var streaming = false
@@ -636,21 +652,33 @@ private final class Session {
             profile = Profile(major: major) ?? .current
             versionPackets += 1
             if !txVariantLocked {
-                // USB6 evidence: HU resends the version packet and ignores every
-                // frame we send. Rotate the TX outer-header/reserved format on
-                // each resend until the HU answers with any other command.
+                // USB7 evidence: four outer-header variants all ignored; HU only
+                // resends version. Rotate handshake *strategy* per resend:
+                // 0 minimal (match only, wait for HU statistical/info per public
+                // sequence), 1 match+device, 2 full burst (USB7), 3 match with
+                // protocol-version field only. Outer header fixed big-endian
+                // reserved-0 (spec + symmetric with HU RX) for all strategies.
                 txVariant = (versionPackets - 1) % 4
-                channels.values.forEach { $0.txVariant = txVariant }
+                channels.values.forEach { $0.txVariant = 3 }
             }
             if versionPackets > 1 {
-                // Head unit restarted the handshake; forget prior progress and resend in full.
                 deviceSent = false; authAnswered = false; authAccepted = false; streaming = false
             }
             log?(CWL("协议版本 {1}.{2}", [String(describing: major), String(describing: payload?.number(2) ?? 0)]))
-            send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 2).data)
-            sendDevice()
-            send(1, 65563) // sync 0x1001b (Crelay wired enum; 0x1005b does not exist)
-            send(1, 65560) // screenOn 0x10018
+            switch txVariant {
+            case 0:
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
+            case 1:
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
+                sendDevice()
+            case 3:
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, major).data)
+            default:
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 2).data)
+                sendDevice()
+                send(1, 65563)
+                send(1, 65560)
+            }
             authenticated = true
             onState?(CWL("CarLife：车机 {1} 已连接，握手中", [String(describing: peer)]))
         case 98371:
@@ -668,8 +696,12 @@ private final class Session {
             send(1, 65574, modules.data)
             send(1, 65585)
             established(reason: CWL("能力声明已发送"))
-        case 98343, 98307:
+        case 98343:
+            // HU statistical info: no reply expected; wait for HU info.
+            log?(CWL("车机统计包已收到"))
+        case 98307:
             sendDevice()
+            send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
         case 98376:
             try require(deviceSent, "unexpected_phase")
             guard let challenge = try proto().text(1) else { throw CarLifeError.protocolViolation("malformed_protobuf") }
@@ -814,7 +846,7 @@ private final class Session {
     }
 
     func tick() {
-        guard active, profile != nil else { return }
+        guard active, profile != nil, txVariantLocked else { return }
         let now = DispatchTime.now().uptimeNanoseconds
         if now - lastSent.uptimeNanoseconds > 1_000_000_000 {
             heartbeatCounter += 200
