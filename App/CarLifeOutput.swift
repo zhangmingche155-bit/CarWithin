@@ -224,7 +224,11 @@ private final class Link: NSObject, StreamDelegate {
     private let eaSession: EASession
     private var thread: Thread?
     private var streamRunLoop: CFRunLoop?
-    private var outBuffer = Data()
+    private var outQueue: [Data] = []
+    /// TX outer-header variant for the on-car A/B rotation (see Session):
+    /// 0 = channel in byte 0, 1 = big-endian channel + echo HU reserved bytes,
+    /// 2 = channel in byte 0 + echo, 3 = big-endian channel, reserved 0 (USB6 format).
+    var txVariant = 0
     private let lock = NSLock()
     private var cancelled = false
     var onData: ((Data) -> Void)?
@@ -262,15 +266,19 @@ private final class Link: NSObject, StreamDelegate {
 
     func write(_ data: Data, channel: Int) {
         var packet = Data(capacity: 8 + data.count)
-        packet.append(contentsOf: [0, 0, 0, UInt8(channel)])
+        if txVariant == 0 || txVariant == 2 {
+            packet.append(contentsOf: [UInt8(channel), 0, 0, 0])
+        } else {
+            packet.append(contentsOf: [0, 0, 0, UInt8(channel)])
+        }
         let length = UInt32(data.count)
         packet.append(contentsOf: [UInt8(length >> 24), UInt8((length >> 16) & 255),
                                    UInt8((length >> 8) & 255), UInt8(length & 255)])
         packet.append(data)
         lock.lock()
-        if outBuffer.isEmpty { progressAt = .now() }
-        outBuffer.append(packet)
-        pendingBytes = outBuffer.count
+        if outQueue.isEmpty { progressAt = .now() }
+        outQueue.append(packet)
+        pendingBytes += packet.count
         lock.unlock()
         if let runLoop = streamRunLoop {
             CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) { [weak self] in self?.drain() }
@@ -281,22 +289,27 @@ private final class Link: NSObject, StreamDelegate {
     private func drain() {
         guard let output = eaSession.outputStream else { return }
         lock.lock(); defer { lock.unlock() }
-        while !outBuffer.isEmpty, output.hasSpaceAvailable {
-            let written = outBuffer.withUnsafeBytes { raw -> Int in
+        // One outer packet per write() call: EASession may preserve write
+        // boundaries, and the head unit may parse per packet, so never coalesce
+        // several framed packets into a single write (USB6 coalesced them).
+        while !outQueue.isEmpty, output.hasSpaceAvailable {
+            let packet = outQueue[0]
+            let written = packet.withUnsafeBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
-                return output.write(base.assumingMemoryBound(to: UInt8.self), maxLength: outBuffer.count)
+                return output.write(base.assumingMemoryBound(to: UInt8.self), maxLength: packet.count)
             }
             if written > 0 {
                 txBytes += written
-                outBuffer.removeFirst(written)
-                pendingBytes = outBuffer.count
+                pendingBytes -= written
                 progressAt = .now()
+                if written == packet.count { outQueue.removeFirst() }
+                else { outQueue[0] = Data(packet.dropFirst(written)); break }
             } else { break }
         }
     }
 
     func cancel() {
-        lock.lock(); cancelled = true; outBuffer = Data(); pendingBytes = 0; lock.unlock()
+        lock.lock(); cancelled = true; outQueue = []; pendingBytes = 0; lock.unlock()
     }
 
     var stalled: Bool {
@@ -326,7 +339,7 @@ private final class Link: NSObject, StreamDelegate {
 
 // MARK: - Framing
 
-struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data; var frameType: Int = 0 }
+struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data; var frameType: Int = 0; var reserved: Int = 0 }
 
 enum CarLifeError: LocalizedError {
     case protocolViolation(String)
@@ -363,8 +376,10 @@ enum CarLifeFraming {
         guard buffer.count >= size else { return nil }
         let bytes = [UInt8](buffer.prefix(size))
         let length: Int, id: Int
+        var reserved = 0
         if size == 8 {
             length = Int(bytes[0]) << 8 | Int(bytes[1])
+            reserved = Int(bytes[2]) << 8 | Int(bytes[3])
             id = Int(UInt32(bytes[4]) << 24 | UInt32(bytes[5]) << 16 | UInt32(bytes[6]) << 8 | UInt32(bytes[7]))
         } else {
             length = Int(UInt32(bytes[0]) << 24 | UInt32(bytes[1]) << 16 | UInt32(bytes[2]) << 8 | UInt32(bytes[3]))
@@ -376,7 +391,7 @@ enum CarLifeFraming {
         guard buffer.count >= size + length else { return nil }
         let payload = Data(buffer[(buffer.startIndex + size)..<(buffer.startIndex + size + length)])
         buffer.removeFirst(size + length)
-        return CarLifeMessage(channel: channel, id: id, payload: payload)
+        return CarLifeMessage(channel: channel, id: id, payload: payload, reserved: reserved)
     }
 }
 
@@ -552,6 +567,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
+        text += "，发送格式 \(Self.txVariantNames[txVariant])\(txVariantLocked ? "（已锁定）" : "")"
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
@@ -565,6 +581,10 @@ private final class Session {
     private var commandHistory: [Int] = []
     private var sentHistory: [Int] = []
     private var versionPackets = 0
+    private var txVariant = 0
+    private var txVariantLocked = false
+    private var lastReserved = 0
+    static let txVariantNames = ["B通道首字节", "C大端+回显保留", "D首字节+回显保留", "A大端保留0"]
     private var heartbeatCounter: Int64 = 0
     private var pendingKeyframe: (picture: [Data], parameterSets: [Data])?
     private var streaming = false
@@ -602,6 +622,8 @@ private final class Session {
         guard active else { return }
         let message = try crypto.transform(wire, encrypt: false)
         lastCommand = message.id
+        if message.reserved != 0 { lastReserved = message.reserved }
+        if message.id != 98305 { txVariantLocked = true }
         if commandHistory.last != lastCommand { commandHistory.append(lastCommand); if commandHistory.count > 32 { commandHistory.removeFirst() } }
         guard profile != nil || message.id == 98305 else { return }
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
@@ -613,12 +635,19 @@ private final class Session {
             let major = payload?.number(1) ?? 0
             profile = Profile(major: major) ?? .current
             versionPackets += 1
+            if !txVariantLocked {
+                // USB6 evidence: HU resends the version packet and ignores every
+                // frame we send. Rotate the TX outer-header/reserved format on
+                // each resend until the HU answers with any other command.
+                txVariant = (versionPackets - 1) % 4
+                channels.values.forEach { $0.txVariant = txVariant }
+            }
             if versionPackets > 1 {
                 // Head unit restarted the handshake; forget prior progress and resend in full.
                 deviceSent = false; authAnswered = false; authAccepted = false; streaming = false
             }
             log?(CWL("协议版本 {1}.{2}", [String(describing: major), String(describing: payload?.number(2) ?? 0)]))
-            send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
+            send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 2).data)
             sendDevice()
             send(1, 65563) // sync 0x1001b (Crelay wired enum; 0x1005b does not exist)
             send(1, 65560) // screenOn 0x10018
@@ -810,7 +839,8 @@ private final class Session {
     private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), frameType: Int = 0) -> Bool {
         guard active, let link = channels[channel] else { return false }
         do {
-            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: frameType), encrypt: true)
+            let reserved = (txVariant == 1 || txVariant == 2) && (channel == 1 || channel == 6) ? lastReserved : frameType
+            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: reserved), encrypt: true)
             link.write(try CarLifeFraming.encode(message), channel: channel)
             if sentHistory.last != id { sentHistory.append(id); if sentHistory.count > 32 { sentHistory.removeFirst() } }
             lastSent = .now()
