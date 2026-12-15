@@ -680,7 +680,8 @@ private final class Session {
     private var txVariantLocked = false
     private var lastReserved = 0
     static let txVariantNames = ["E仅版本匹配", "F匹配+设备信息", "G全量连发", "H匹配带版本字段",
-                                 "I外层长含头", "J无外层头", "K外层长仅载荷", "L匹配+设备+鉴权结果"]
+                                 "I外层长含头", "J无外层头", "K外层长仅载荷", "L匹配+设备+鉴权结果",
+                                 "M注册帧先行", "N鉴权结果先行", "O匹配状态0", "P全鉴权序列"]
     private var heartbeatCounter: Int64 = 0
     private var pendingKeyframe: (picture: [Data], parameterSets: [Data])?
     private var streaming = false
@@ -738,11 +739,11 @@ private final class Session {
                 // sequence), 1 match+device, 2 full burst (USB7), 3 match with
                 // protocol-version field only. Outer header fixed big-endian
                 // reserved-0 (spec + symmetric with HU RX) for all strategies.
-                txVariant = (versionPackets - 1) % 8
+                txVariant = (versionPackets - 1) % 12
                 // USB9 evidence: writes reach the HU (enqueued==written, space events
                 // normal) yet every strategy E-H is ignored. Untested variables:
                 // outer length semantics / no outer header / auth-result early.
-                let mode = [0, 0, 0, 0, 1, 2, 3, 0][txVariant]
+                let mode = [0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0][txVariant]
                 channels.values.forEach { $0.txVariant = 3; $0.outerMode = mode }
             }
             if versionPackets > 1 {
@@ -766,6 +767,22 @@ private final class Session {
                 send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 0).data)
                 sendDevice()
                 send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
+            case 8: // M: MD register type (0x10001) before match + device.
+                send(1, 65537, CarLifeProtoWriter().number(1, 1).data)
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
+                sendDevice()
+            case 9: // N: authen result before match.
+                send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
+                sendDevice()
+            case 10: // O: matchStatus 0 semantics probe.
+                send(1, 65538, CarLifeProtoWriter().number(1, 0).data)
+                sendDevice()
+            case 11: // P: match + device + authen + feature-config request.
+                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
+                sendDevice()
+                send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
+                send(1, 65617, Data())
             default: // 4,5,6 outer-header variants: match + device
                 send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
                 sendDevice()
