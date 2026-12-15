@@ -693,6 +693,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             endProjectionActivity(clearPhase: false)
         }
         let battery: [String] = []
+        let now = Date()
         if !force, projectionLastPhase == phase, !battery.isEmpty, let last = projectionLastBatteryAt,
            now.timeIntervalSince(last) < 5 {
             if projectionBatteryWork == nil {
