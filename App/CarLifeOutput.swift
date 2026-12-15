@@ -58,7 +58,7 @@ final class CarLifeOutput {
             timer.schedule(deadline: .now() + 1, repeating: 1)
             timer.setEventHandler { [weak self] in
                 guard let self, self.running else { return }
-                self.session?.tick(); self.checkSession()
+                self.session?.tick(); self.checkSession(); self.publishDiag()
                 if self.link == nil { self.connectIfPossible() }
             }
             timer.resume(); self.timer = timer
@@ -541,12 +541,23 @@ private final class Session {
     let peer: String
     private(set) var active = true
     private(set) var authenticated = false
-    var diagStep: String { (authenticated ? "已建立会话" : deviceSent ? "已发设备信息" : profile != nil ? "已回版本" : "等车机首包") + (lastCommand >= 0 ? "，末命令 0x" + String(lastCommand, radix: 16) : "") }
+    var diagStep: String {
+        var text = authenticated ? "已建立会话" : deviceSent ? "已发设备信息" : profile != nil ? "已回版本" : "等车机首包"
+        if lastCommand >= 0 { text += "，末命令 0x" + String(lastCommand, radix: 16) }
+        text += "，推流\(streaming ? "开" : "关")，已发视频帧 \(framesSent)"
+        if !commandHistory.isEmpty {
+            text += "，命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
+        }
+        return text
+    }
     private var channels: [Int: Link] = [:]
     private let crypto = CarLifeCrypto()
     private var profile: Profile?
     private var deviceSent = false, authAnswered = false, authAccepted = false
     private var lastCommand = -1
+    private var commandHistory: [Int] = []
+    private var heartbeatCounter: Int64 = 0
+    private var pendingKeyframe: (picture: [Data], parameterSets: [Data])?
     private var streaming = false
     private var encryptionRequested = false
     private let width: Int, height: Int, maxFPS: Int
@@ -582,6 +593,7 @@ private final class Session {
         guard active else { return }
         let message = try crypto.transform(wire, encrypt: false)
         lastCommand = message.id & 0xffff
+        if commandHistory.last != lastCommand { commandHistory.append(lastCommand); if commandHistory.count > 32 { commandHistory.removeFirst() } }
         guard profile != nil || message.id == 98305 else { return }
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
         switch message.id {
@@ -594,20 +606,21 @@ private final class Session {
             log?(CWL("协议版本 {1}.{2}", [String(describing: major), String(describing: payload?.number(2) ?? 0)]))
             send(1, 65538, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
             sendDevice()
-            send(1, 65627)
-            send(1, 65560)
+            send(1, 65563) // sync 0x1001b (Crelay wired enum; 0x1005b does not exist)
+            send(1, 65560) // screenOn 0x10018
             authenticated = true
             onState?(CWL("CarLife：车机 {1} 已连接，握手中", [String(describing: peer)]))
         case 98371:
             // Head unit requests capability declaration + module list (Crelay wired flow).
+            requestKeyframe(CWL("提前请求关键帧"))
             send(1, 65604, CarLifeProtoWriter().number(1, 1)
                 .bytes(2, CarLifeProtoWriter().number(1, 0).number(2, 1).data).data)
             send(1, 65611, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
             send(1, 65617, Data(), frameType: 1)
-            var modules = CarLifeProtoWriter()
-            for moduleID: Int64 in [4, 3, 2] {
-                modules = modules.bytes(2, CarLifeProtoWriter().number(1, moduleID)
-                    .bytes(2, CarLifeProtoWriter().number(1, 1).number(2, 0).data).data)
+            // Crelay moduleRegister: {1:count, 2:{1:module, 2:status}...}, order 1,3,4,2, status 0.
+            var modules = CarLifeProtoWriter().number(1, 4)
+            for moduleID: Int64 in [1, 3, 4, 2] {
+                modules = modules.bytes(2, CarLifeProtoWriter().number(1, moduleID).number(2, 0).data)
             }
             send(1, 65574, modules.data)
             send(1, 65585)
@@ -660,9 +673,20 @@ private final class Session {
             send(encoderChannel, 65544, CarLifeProtoWriter().number(1, Int64(width)).number(2, Int64(height)).number(3, Int64(fps)).data)
         case 98313:
             try require(authenticated, "unexpected_phase")
-            send(1, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data)
+            // Crelay audio start sequence: sync, audio params (media ch), metadata, sync, sync,
+            // module 3 on. Then flush any keyframe cached before handshake end.
+            send(1, 65563)
+            send(3, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data)
+            send(1, 65589, Data(), frameType: 0) // mediaMetadata 0x10035
+            send(1, 65563); send(1, 65563)
+            send(1, 65574, CarLifeProtoWriter().number(1, 1)
+                .bytes(2, CarLifeProtoWriter().number(1, 3).number(2, 1).data).data)
             streaming = true; waitingForKeyframe = true
-            onState?(CWL("CarLife：车机已请求画面，正在等待关键帧"))
+            onState?(CWL("CarLife：车机已请求画面，正在发送"))
+            if let pending = pendingKeyframe {
+                pendingKeyframe = nil
+                video(picture: pending.picture, keyframe: true, parameterSets: pending.parameterSets)
+            }
             requestKeyframe(CWL("车机请求画面"))
         case 98314:
             streaming = false
@@ -698,14 +722,19 @@ private final class Session {
         send(1, 65540, CarLifeProtoWriter().text(1, "iOS").text(4, "iOS").text(7, "iPhone")
             .text(14, machine.isEmpty ? "iPhone" : machine)
             .text(36, "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)")
-            .text(38, "TempMDToken123").data)
+            .text(38, "TempDMToken123").data)
         deviceSent = true
     }
 
     // MARK: Video
 
     func video(picture: [Data], keyframe: Bool, parameterSets: [Data]) {
-        guard active, authenticated, streaming, let videoLink = channels[2], let profile else { return }
+        guard active, authenticated, let videoLink = channels[2], let profile else { return }
+        guard streaming else {
+            // Cache the latest keyframe so handshake end can flush it immediately (Crelay).
+            if keyframe { pendingKeyframe = (picture, parameterSets) }
+            return
+        }
         if waitingForKeyframe {
             guard keyframe else { return }
             waitingForKeyframe = false
@@ -742,7 +771,10 @@ private final class Session {
     func tick() {
         guard active, profile != nil else { return }
         let now = DispatchTime.now().uptimeNanoseconds
-        if now - lastSent.uptimeNanoseconds > 1_000_000_000 { send(channels[2] != nil ? 2 : 1, 131074) }
+        if now - lastSent.uptimeNanoseconds > 1_000_000_000 {
+            heartbeatCounter += 200
+            send(1, 65590, CarLifeProtoWriter().number(1, heartbeatCounter).data, frameType: 2) // clientHeartbeat 0x10036
+        }
         // Some head units only recover from decoder resets at a keyframe; keep them regular.
         if streaming, now - lastKeyframeRequest.uptimeNanoseconds >= 1_500_000_000 { requestKeyframe(nil) }
     }
