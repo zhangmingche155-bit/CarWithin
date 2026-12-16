@@ -921,7 +921,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         configureOutputCard(browserCard)
         stack.addArrangedSubview(browserCard)
         configureConnectionCard(carLifeCard, title: CWL("CarLife 连接"), symbol: "car.rear.fill", color: .systemGreen,
-            instructions: CWL("让车机和 iPhone 连同一个 Wi-Fi。打开车机上的 CarLife，再启动本机 CarPlay。"),
+            instructions: CWL("用 USB 线连接 iPhone 和车机，打开车机上的 CarLife，再启动本机 CarPlay。"),
             status: carLifeCardStatus)
         let carLifeSettings = UIButton(type: .system)
         carLifeSettings.configuration = .tinted()

@@ -662,7 +662,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手策略 \(Self.txVariantNames[txVariant])\(txVariantLocked ? "（已锁定）" : "")"
+        text += "，握手 固定组合 res2/3"
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
@@ -676,13 +676,8 @@ private final class Session {
     private var commandHistory: [Int] = []
     private var sentHistory: [Int] = []
     private var versionPackets = 0
-    private var txVariant = 0
+    /// True once the HU sends anything beyond the version packet (heartbeat gate).
     private var txVariantLocked = false
-    private var lastReserved = 0
-    static let txVariantNames = ["E仅版本匹配", "F匹配+设备信息", "G全量连发", "H匹配带版本字段",
-                                 "I外层长含头", "J无外层头", "K外层长仅载荷", "L匹配+设备+鉴权结果",
-                                 "M注册帧先行", "N鉴权结果先行", "O匹配状态0", "P全鉴权序列",
-                                 "Q全回显版本", "R全回显+设备"]
     private var heartbeatCounter: Int64 = 0
     private var pendingKeyframe: (picture: [Data], parameterSets: [Data])?
     private var streaming = false
@@ -720,7 +715,6 @@ private final class Session {
         guard active else { return }
         let message = try crypto.transform(wire, encrypt: false)
         lastCommand = message.id
-        if message.reserved != 0 { lastReserved = message.reserved }
         if message.id != 98305 { txVariantLocked = true }
         if commandHistory.last != lastCommand { commandHistory.append(lastCommand); if commandHistory.count > 32 { commandHistory.removeFirst() } }
         guard profile != nil || message.id == 98305 else { return }
@@ -733,70 +727,19 @@ private final class Session {
             let major = payload?.number(1) ?? 0
             profile = Profile(major: major) ?? .current
             versionPackets += 1
-            if !txVariantLocked {
-                // USB7 evidence: four outer-header variants all ignored; HU only
-                // resends version. Rotate handshake *strategy* per resend:
-                // 0 minimal (match only, wait for HU statistical/info per public
-                // sequence), 1 match+device, 2 full burst (USB7), 3 match with
-                // protocol-version field only. Outer header fixed big-endian
-                // reserved-0 (spec + symmetric with HU RX) for all strategies.
-                txVariant = (versionPackets - 1) % 14
-                // USB9 evidence: writes reach the HU (enqueued==written, space events
-                // normal) yet every strategy E-H is ignored. Untested variables:
-                // outer length semantics / no outer header / auth-result early.
-                let mode = [0, 0, 0, 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0][txVariant]
-                channels.values.forEach { $0.txVariant = 3; $0.outerMode = mode }
-            }
             if versionPackets > 1 {
                 deviceSent = false; authAnswered = false; authAccepted = false; streaming = false
             }
             log?(CWL("协议版本 {1}.{2}", [String(describing: major), String(describing: payload?.number(2) ?? 0)]))
-            switch txVariant {
-            case 0:
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
-            case 1:
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
-                sendDevice()
-            case 3:
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, major).data)
-            case 2:
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 2).data)
-                sendDevice()
-                send(1, 65563)
-                send(1, 65560)
-            case 7:
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).number(2, 0).data)
-                sendDevice()
-                send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
-            case 8: // M: MD register type (0x10001) before match + device.
-                send(1, 65537, CarLifeProtoWriter().number(1, 1).data)
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
-                sendDevice()
-            case 9: // N: authen result before match.
-                send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
-                sendDevice()
-            case 10: // O: matchStatus 0 semantics probe.
-                send(1, 65538, CarLifeProtoWriter().number(1, 0).data)
-                sendDevice()
-            case 11: // P: match + device + authen + feature-config request.
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
-                sendDevice()
-                send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
-                send(1, 65617, Data())
-            case 12: // Q (DeepSeek): echo HU reserved bytes + version payload {1:2,2:0}.
-                send(1, 65538, CarLifeProtoWriter().number(1, 2).number(2, 0).data, frameType: lastReserved)
-            case 13: // R: Q plus device info, both echoing reserved bytes.
-                send(1, 65538, CarLifeProtoWriter().number(1, 2).number(2, 0).data, frameType: lastReserved)
-                if !deviceSent {
-                    deviceSent = true
-                    send(1, 65540, CarLifeProtoWriter().text(1, "iOS").text(4, "iOS").text(7, "iPhone")
-                        .text(22, "TempDMToken123").data, frameType: lastReserved)
-                }
-            default: // 4,5,6 outer-header variants: match + device
-                send(1, 65538, CarLifeProtoWriter().number(1, 1).data)
-                sendDevice()
-            }
+            // FIX1 (2026-12-16): single fixed burst, exact bytes from Crelay static
+            // analysis. Inner-header reserved: MATCH=2, MD_INFO/FOREGROUND/SCREEN_ON=3
+            // (USB12 strategies all sent reserved 0 and were ignored). Repeated
+            // version packets resend the whole group, same as Crelay.
+            channels.values.forEach { $0.outerMode = 0 }
+            send(1, 65538, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
+            sendDevice()
+            send(1, 65563, frameType: 3)
+            send(1, 65560, frameType: 3)
             authenticated = true
             onState?(CWL("CarLife：车机 {1} 已连接，握手中", [String(describing: peer)]))
         case 98371:
@@ -915,9 +858,8 @@ private final class Session {
         let osVersion = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
         send(1, 65540, CarLifeProtoWriter().text(1, "iOS").text(4, "iOS").text(7, "iPhone")
             .text(14, machine.isEmpty ? "iPhone" : machine)
-            .text(19, osVersion).text(20, osVersion).text(22, "TempDMToken123")
             .text(36, osVersion)
-            .text(38, "TempDMToken123").data)
+            .text(38, "TempDMToken123").data, frameType: 3)
         deviceSent = true
     }
 
@@ -989,8 +931,7 @@ private final class Session {
     private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), frameType: Int = 0) -> Bool {
         guard active, let link = channels[channel] else { return false }
         do {
-            // Reserved bytes always 0 (public spec). USB8 strategies F/G echoed the
-            // HU reserved bytes unintentionally via the reused txVariant variable.
+            // frameType is the inner-header reserved u16 (FIX1: MATCH=2, others=3).
             let reserved = frameType
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: reserved), encrypt: true)
             link.write(try CarLifeFraming.encode(message), channel: channel)
