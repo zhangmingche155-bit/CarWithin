@@ -662,7 +662,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手 固定组合 res2/3"
+        text += "，握手 固定组合 res2/3+后续"
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
@@ -745,24 +745,25 @@ private final class Session {
         case 98371:
             // Head unit requests capability declaration + module list (Crelay wired flow).
             requestKeyframe(CWL("提前请求关键帧"))
+            // FIX1b: reserved exact values from Crelay static analysis (0x44=3, 0x4b=2, 0x51=1).
             send(1, 65604, CarLifeProtoWriter().number(1, 1)
-                .bytes(2, CarLifeProtoWriter().number(1, 0).number(2, 1).data).data)
-            send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
-            send(1, 65617, Data())
+                .bytes(2, CarLifeProtoWriter().number(1, 0).number(2, 1).data).data, frameType: 3)
+            send(1, 65611, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
+            send(1, 65617, Data(), frameType: 1)
             // Crelay moduleRegister: {1:count, 2:{1:module, 2:status}...}, order 1,3,4,2, status 0.
             var modules = CarLifeProtoWriter().number(1, 4)
             for moduleID: Int64 in [1, 3, 4, 2] {
                 modules = modules.bytes(2, CarLifeProtoWriter().number(1, moduleID).number(2, 0).data)
             }
-            send(1, 65574, modules.data)
-            send(1, 65585)
+            send(1, 65574, modules.data, frameType: 3)
+            send(1, 65585, frameType: 3)
             established(reason: CWL("能力声明已发送"))
         case 98343:
             // HU statistical info: no reply expected; wait for HU info.
             log?(CWL("车机统计包已收到"))
         case 98307:
             sendDevice()
-            send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
+            send(1, 65611, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
         case 98376:
             try require(deviceSent, "unexpected_phase")
             guard let challenge = try proto().text(1) else { throw CarLifeError.protocolViolation("malformed_protobuf") }
@@ -773,14 +774,14 @@ private final class Session {
             try require(authAnswered, "unexpected_phase")
             try require(try proto().number(1) == 1, "auth_rejected")
             authAccepted = true
-            send(1, 65611, CarLifeProtoWriter().number(1, 1).data)
+            send(1, 65611, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
         case 98380:
             try require(authAccepted, "unexpected_phase")
             established(reason: CWL("认证通过"))
             let flags: [(String, Int64)] = [("AAC_SUPPORT", 0), ("CONTENT_ENCRYPTION", 0), ("CONNECT_TYPE", 2)]
             var writer = CarLifeProtoWriter().number(1, Int64(flags.count))
             for (key, value) in flags { writer = writer.bytes(2, CarLifeProtoWriter().text(1, key).number(2, value).data) }
-            send(1, 65617, writer.data)
+            send(1, 65617, writer.data, frameType: 1)
         case 98386:
             log?(CWL("车机功能列表已收到"))
         case 98411:
@@ -806,17 +807,17 @@ private final class Session {
             fps = requestedFPS > 0 ? min(max(requestedFPS, 1), maxFPS) : maxFPS
             encoderChannel = message.channel
             log?(CWL("车机屏幕 {1}×{2}，请求 {3} FPS；发送 {4}×{5} @ {6} FPS H.264", [String(describing: rawWidth), String(describing: rawHeight), String(describing: requestedFPS), String(describing: width), String(describing: height), String(describing: fps)]))
-            send(encoderChannel, 65544, CarLifeProtoWriter().number(1, Int64(width)).number(2, Int64(height)).number(3, Int64(fps)).data)
+            send(encoderChannel, 65544, CarLifeProtoWriter().number(1, Int64(width)).number(2, Int64(height)).number(3, Int64(fps)).data, frameType: 3)
         case 98313:
             try require(authenticated, "unexpected_phase")
             // Crelay audio start sequence: sync, audio params (media ch), metadata, sync, sync,
             // module 3 on. Then flush any keyframe cached before handshake end.
-            send(1, 65563)
+            send(1, 65563, frameType: 3)
             send(3, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data)
             send(1, 65589, Data()) // mediaMetadata 0x10035
-            send(1, 65563); send(1, 65563)
+            send(1, 65563, frameType: 3); send(1, 65563, frameType: 3)
             send(1, 65574, CarLifeProtoWriter().number(1, 1)
-                .bytes(2, CarLifeProtoWriter().number(1, 3).number(2, 1).data).data)
+                .bytes(2, CarLifeProtoWriter().number(1, 3).number(2, 1).data).data, frameType: 3)
             streaming = true; waitingForKeyframe = true
             onState?(CWL("CarLife：车机已请求画面，正在发送"))
             if let pending = pendingKeyframe {
@@ -910,7 +911,7 @@ private final class Session {
         let now = DispatchTime.now().uptimeNanoseconds
         if now - lastSent.uptimeNanoseconds > 1_000_000_000 {
             heartbeatCounter += 200
-            send(1, 65590, CarLifeProtoWriter().number(1, heartbeatCounter).data) // clientHeartbeat 0x10036
+            send(1, 65590, CarLifeProtoWriter().number(1, heartbeatCounter).data, frameType: 2) // clientHeartbeat 0x10036
         }
         // Some head units only recover from decoder resets at a keyframe; keep them regular.
         if streaming, now - lastKeyframeRequest.uptimeNanoseconds >= 1_500_000_000 { requestKeyframe(nil) }
