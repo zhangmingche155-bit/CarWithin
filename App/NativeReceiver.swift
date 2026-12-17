@@ -817,9 +817,11 @@ final class NativeReceiver {
                         }
                     }
                 }
-                if configuration.browserAudio {
+                if configuration.browserAudio || configuration.carLifeEnabled {
                     media.onBrowserAudio = { [weak self] stream, buffer, stamp in
-                        self?.videoOutput.appendAudio(buffer, stream: stream, stamp: stamp)
+                        guard let self else { return }
+                        if configuration.browserAudio { self.videoOutput.appendAudio(buffer, stream: stream, stamp: stamp) }
+                        if configuration.carLifeEnabled { self.carLife.appendAudio(buffer) }
                     }
                 }
                 if let nightMode { media.setNightMode(nightMode) }
