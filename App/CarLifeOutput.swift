@@ -702,7 +702,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手 FIX5 音频应答+补声明，音频帧 \(audioFramesSent)，音频已发\(audioBytesSent / 1024)KB，车机音频应答×\(huAudioResponses)\(huAudioLastHex.isEmpty ? "" : "[\(huAudioLastHex)]")"
+        text += "，握手 FIX6 媒体ID修正，音频帧 \(audioFramesSent)，音频已发\(audioBytesSent / 1024)KB，车机音频应答×\(huAudioResponses)\(huAudioLastHex.isEmpty ? "" : "[\(huAudioLastHex)]")\(huPayloadDiag.isEmpty ? "" : "，车机载荷 \(huPayloadDiag)")"
         if lastKeyCode >= 0 { text += "，末按键码 \(lastKeyCode)" }
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
@@ -734,6 +734,7 @@ private final class Session {
     private var audioBytesSent: UInt64 = 0
     private var audioFramesSent = 0
     private var huAudioResponses = 0
+    private var huPayloadDiag = ""
     private var huAudioLastHex = ""
     private var audioDeclaredForStream = false
     private var lastKeyCode: Int64 = -1
@@ -764,6 +765,9 @@ private final class Session {
         let message = try crypto.transform(wire, encrypt: false)
         lastCommand = message.id
         if message.id != 98305 { txVariantLocked = true }
+        if [98313, 98437, 98450, 98344].contains(message.id) {
+            huPayloadDiag = "0x" + String(message.id, radix: 16) + "[" + message.payload.prefix(24).map { String(format: "%02x", $0) }.joined(separator: " ") + "]"
+        }
         if commandHistory.last != lastCommand { commandHistory.append(lastCommand); if commandHistory.count > 32 { commandHistory.removeFirst() } }
         guard profile != nil || message.id == 98305 || message.id == 98307 || message.id == 98343 else { return }
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
@@ -970,7 +974,11 @@ private final class Session {
         if framesSent == 1 { onState?(CWL("CarLife：正在向车机 {1} 发送 CarPlay 画面", [String(describing: peer)])) }
     }
 
-    /// FIX3: PCM data frames, byte-exact from Crelay: channel 3, 4096-byte slices,
+    /// FIX6: wire ids are standard CarLife MEDIA_INIT 0x30001 / MEDIA_DATA 0x30006.
+    /// Crelay's internal ids (0x10003 / 0x60003) are half-swapped by its encoder
+    /// (0x1b0d00 rev+split); FIX3-FIX5 wrote the internal form straight BE, so the
+    /// HU never recognised the media channel and never answered 0x18028.
+    /// PCM data frames: channel 3, 4096-byte slices,
     /// inner [len u32BE][timestamp_ms u32BE][serviceType 6 u16BE][reserved 3 u16BE][PCM].
     /// Crelay audio start sequence; re-sent on HU audio response and
     /// before the first PCM of a stream (stream rebuild re-declare).
@@ -978,7 +986,7 @@ private final class Session {
         send(1, 65563, frameType: 3)
         send(1, 65589, CarLifeProtoWriter().text(1, "").text(2, "").text(3, "").text(4, "").text(5, "").data)
         send(1, 65563, frameType: 3); send(1, 65563, frameType: 3)
-        send(3, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data, frameType: 3)
+        send(3, 0x00030001, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data, frameType: 3)
         send(1, 65574, CarLifeProtoWriter().number(1, 1)
             .bytes(2, CarLifeProtoWriter().number(1, 3).number(2, 1).data).data, frameType: 3)
         audioDeclaredForStream = true
@@ -993,7 +1001,7 @@ private final class Session {
             let chunk = Data(audioPending.prefix(4096))
             audioPending.removeFirst(4096)
             let stamp = UInt32(truncatingIfNeeded: audioBytesSent * 1000 / 192000)
-            guard send(3, 0x00060003, chunk, timestamp: stamp) else { return }
+            guard send(3, 0x00030006, chunk, timestamp: stamp) else { return }
             audioBytesSent += 4096
             audioFramesSent += 1
         }
@@ -1029,7 +1037,7 @@ private final class Session {
             let reserved = frameType
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: reserved, timestamp: timestamp), encrypt: true)
             link.write(try CarLifeFraming.encode(message), channel: channel)
-            if id != 0x00060003, sentHistory.last != id { sentHistory.append(id); if sentHistory.count > 32 { sentHistory.removeFirst() } }
+            if id != 0x00030006, sentHistory.last != id { sentHistory.append(id); if sentHistory.count > 32 { sentHistory.removeFirst() } }
             lastSent = .now()
             return true
         } catch {
