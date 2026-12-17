@@ -1848,6 +1848,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         if outputMode == .carLinkDirect { config.carLinkHeadUnitAddress = carLinkAddress }
         config.carLifeEnabled = outputMode == .carLife
+        // FIX4: soundOutput is forced to .phone for CarLife, which made
+        // audioEnabled false, so the CarPlay session never declared audio
+        // and iPhone never sent an audio stream (FIX3 audio frames stayed 0).
+        // CarLife needs the decoded PCM, so declare audio like Crelay does.
+        if config.carLifeEnabled { config.audioEnabled = true }
         let carLifeAddress = (carLifeAddressField.text ?? "").trimmingCharacters(in: .whitespaces)
         config.carLifeAddress = !config.carLifeEnabled || carLifeAddress.isEmpty ? nil : carLifeAddress
     }

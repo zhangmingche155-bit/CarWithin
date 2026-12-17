@@ -40,6 +40,10 @@ final class CarLifeOutput {
     private var accessoryConnectionID: Int = 0
     private var sessionCreateCount = 0
 
+    /// FIX4 diagnostics: appendAudio entry count (== onBrowserAudio calls
+    /// routed here), kept apart from frames actually sent to the head unit.
+    private let audioDiagLock = NSLock()
+    private var appendAudioCalls = 0
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
@@ -94,6 +98,7 @@ final class CarLifeOutput {
     /// FIX3: decoded CarPlay audio -> 48 kHz stereo Int16 LE PCM for the head unit.
     /// Called on the audio render queue; conversion is cheap linear resampling.
     func appendAudio(_ buffer: AVAudioPCMBuffer) {
+        audioDiagLock.lock(); appendAudioCalls += 1; audioDiagLock.unlock()
         let frames = Int(buffer.frameLength)
         let channels = Int(buffer.format.channelCount)
         let rate = buffer.format.sampleRate
@@ -278,6 +283,9 @@ final class CarLifeOutput {
             if !firstRxHex.isEmpty { text += "，首包 \(firstRxHex)" }
             if let link, !link.firstTxHex.isEmpty { text += "，首发 \(link.firstTxHex)" }
             if let session { text += "，步骤 \(session.diagStep)" }
+            audioDiagLock.lock(); let audioCalls = appendAudioCalls; audioDiagLock.unlock()
+            let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+            text += "，音频入口×\(audioCalls)，路由 \(route.isEmpty ? "无" : route)"
             if !accessoryDiag.isEmpty { text += "，\(accessoryDiag)" }
             if let link { text += "，流 \(link.streamDiag)" }
         } else if sessionCreateCount > 0 {
@@ -690,7 +698,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手 FIX3 音频+按键，音频帧 \(audioFramesSent)"
+        text += "，握手 FIX4 音频声明+按键，音频帧 \(audioFramesSent)"
         if lastKeyCode >= 0 { text += "，末按键码 \(lastKeyCode)" }
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
