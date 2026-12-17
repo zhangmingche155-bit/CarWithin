@@ -44,6 +44,7 @@ final class CarLifeOutput {
     /// routed here), kept apart from frames actually sent to the head unit.
     private let audioDiagLock = NSLock()
     private var appendAudioCalls = 0
+    private var audioPeak: Float = 0
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
@@ -104,6 +105,7 @@ final class CarLifeOutput {
         let rate = buffer.format.sampleRate
         guard frames > 0, (1...2).contains(channels), rate > 0, let planes = buffer.floatChannelData else { return }
         let outFrames = max(1, Int((Double(frames) * 48000.0 / rate).rounded()))
+        var peak: Float = 0
         var pcm = Data(capacity: outFrames * 4)
         for frame in 0..<outFrames {
             let pos = Double(frame) * rate / 48000.0
@@ -113,10 +115,12 @@ final class CarLifeOutput {
                 let plane = planes[min(channel, channels - 1)]
                 let value = plane[i0] * (1 - frac) + plane[i1] * frac
                 let bounded = value.isFinite ? min(1, max(-1, value)) : 0
+                if abs(bounded) > peak { peak = abs(bounded) }
                 var sample = Int16(bounded * 32767).littleEndian
                 withUnsafeBytes(of: &sample) { pcm.append(contentsOf: $0) }
             }
         }
+        audioDiagLock.lock(); if peak > audioPeak { audioPeak = peak }; audioDiagLock.unlock()
         queue.async { [weak self] in
             guard let self, self.running, let session = self.session else { return }
             session.audio(pcm: pcm)
@@ -283,9 +287,9 @@ final class CarLifeOutput {
             if !firstRxHex.isEmpty { text += "，首包 \(firstRxHex)" }
             if let link, !link.firstTxHex.isEmpty { text += "，首发 \(link.firstTxHex)" }
             if let session { text += "，步骤 \(session.diagStep)" }
-            audioDiagLock.lock(); let audioCalls = appendAudioCalls; audioDiagLock.unlock()
+            audioDiagLock.lock(); let audioCalls = appendAudioCalls; let peak = audioPeak; audioDiagLock.unlock()
             let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
-            text += "，音频入口×\(audioCalls)，路由 \(route.isEmpty ? "无" : route)"
+            text += "，音频入口×\(audioCalls)，峰值\(String(format: "%.2f", peak))，路由 \(route.isEmpty ? "无" : route)"
             if !accessoryDiag.isEmpty { text += "，\(accessoryDiag)" }
             if let link { text += "，流 \(link.streamDiag)" }
         } else if sessionCreateCount > 0 {
@@ -698,7 +702,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手 FIX4 音频声明+按键，音频帧 \(audioFramesSent)"
+        text += "，握手 FIX5 音频应答+补声明，音频帧 \(audioFramesSent)，音频已发\(audioBytesSent / 1024)KB，车机音频应答×\(huAudioResponses)\(huAudioLastHex.isEmpty ? "" : "[\(huAudioLastHex)]")"
         if lastKeyCode >= 0 { text += "，末按键码 \(lastKeyCode)" }
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
@@ -729,6 +733,9 @@ private final class Session {
     private var audioPending = Data()
     private var audioBytesSent: UInt64 = 0
     private var audioFramesSent = 0
+    private var huAudioResponses = 0
+    private var huAudioLastHex = ""
+    private var audioDeclaredForStream = false
     private var lastKeyCode: Int64 = -1
     private var waitingForKeyframe = true
     private var parameterSetsSent = false
@@ -844,12 +851,9 @@ private final class Session {
             // Crelay audio start sequence: sync, audio params (media ch), metadata, sync, sync,
             // module 3 on. Then flush any keyframe cached before handshake end.
             // FIX3: Crelay start order FOREGROUND, metadata, FOREGROUND x2, params, module.
-            send(1, 65563, frameType: 3)
-            send(1, 65589, CarLifeProtoWriter().text(1, "").text(2, "").text(3, "").text(4, "").text(5, "").data)
-            send(1, 65563, frameType: 3); send(1, 65563, frameType: 3)
-            send(3, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data, frameType: 3)
-            send(1, 65574, CarLifeProtoWriter().number(1, 1)
-                .bytes(2, CarLifeProtoWriter().number(1, 3).number(2, 1).data).data, frameType: 3)
+            sendAudioDeclaration()
+            // PCM may start much later; re-declare right before first frame.
+            audioDeclaredForStream = false
             streaming = true; waitingForKeyframe = true
             onState?(CWL("CarLife：车机已请求画面，正在发送"))
             if let pending = pendingKeyframe {
@@ -858,9 +862,17 @@ private final class Session {
             }
             requestKeyframe(CWL("车机请求画面"))
         case 98314:
-            streaming = false
+            streaming = false; audioDeclaredForStream = false
             releaseTouches()
             onState?(CWL("CarLife：车机暂停了画面"))
+        case 98344:
+            // FIX5: HU audio response (0x18028). Crelay re-declares audio
+            // params+metadata when the HU opens/acks the audio channel;
+            // FIX4 never handled it, so PCM may flow into a closed channel.
+            huAudioResponses += 1
+            huAudioLastHex = message.payload.prefix(16).map { String(format: "%02x", $0) }.joined(separator: " ")
+            log?(CWL("车机音频应答×{1} [{2}]，重发音频声明", [String(huAudioResponses), huAudioLastHex]))
+            if streaming { sendAudioDeclaration() }
         case 98389:
             if let code = try? proto().text(1) { log?(CWL("车机状态码 {1}", [String(describing: code.prefix(40))])) }
         case 425985, 425998:
@@ -960,8 +972,21 @@ private final class Session {
 
     /// FIX3: PCM data frames, byte-exact from Crelay: channel 3, 4096-byte slices,
     /// inner [len u32BE][timestamp_ms u32BE][serviceType 6 u16BE][reserved 3 u16BE][PCM].
+    /// Crelay audio start sequence; re-sent on HU audio response and
+    /// before the first PCM of a stream (stream rebuild re-declare).
+    private func sendAudioDeclaration() {
+        send(1, 65563, frameType: 3)
+        send(1, 65589, CarLifeProtoWriter().text(1, "").text(2, "").text(3, "").text(4, "").text(5, "").data)
+        send(1, 65563, frameType: 3); send(1, 65563, frameType: 3)
+        send(3, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data, frameType: 3)
+        send(1, 65574, CarLifeProtoWriter().number(1, 1)
+            .bytes(2, CarLifeProtoWriter().number(1, 3).number(2, 1).data).data, frameType: 3)
+        audioDeclaredForStream = true
+    }
+
     func audio(pcm: Data) {
         guard active, authenticated, streaming, let link = channels[3] else { return }
+        if !audioDeclaredForStream { sendAudioDeclaration() }
         if link.pendingBytes > 512 * 1024 { audioPending.removeAll(); return }
         audioPending.append(pcm)
         while audioPending.count >= 4096 {
