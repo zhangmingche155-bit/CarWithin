@@ -662,7 +662,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手 固定组合 res2/3+后续"
+        text += "，握手 FIX2 能力声明触发"
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
@@ -671,7 +671,7 @@ private final class Session {
     private var channels: [Int: Link] = [:]
     private let crypto = CarLifeCrypto()
     private var profile: Profile?
-    private var deviceSent = false, authAnswered = false, authAccepted = false
+    private var deviceSent = false, authAnswered = false, authAccepted = false, capabilitySent = false
     private var lastCommand = -1
     private var commandHistory: [Int] = []
     private var sentHistory: [Int] = []
@@ -717,7 +717,7 @@ private final class Session {
         lastCommand = message.id
         if message.id != 98305 { txVariantLocked = true }
         if commandHistory.last != lastCommand { commandHistory.append(lastCommand); if commandHistory.count > 32 { commandHistory.removeFirst() } }
-        guard profile != nil || message.id == 98305 else { return }
+        guard profile != nil || message.id == 98305 || message.id == 98307 || message.id == 98343 else { return }
         func proto() throws -> CarLifeProto { try CarLifeProto(parsing: message.payload) }
         switch message.id {
         case 98305:
@@ -728,7 +728,7 @@ private final class Session {
             profile = Profile(major: major) ?? .current
             versionPackets += 1
             if versionPackets > 1 {
-                deviceSent = false; authAnswered = false; authAccepted = false; streaming = false
+                deviceSent = false; authAnswered = false; authAccepted = false; capabilitySent = false; streaming = false
             }
             log?(CWL("协议版本 {1}.{2}", [String(describing: major), String(describing: payload?.number(2) ?? 0)]))
             // FIX1 (2026-12-16): single fixed burst, exact bytes from Crelay static
@@ -745,25 +745,15 @@ private final class Session {
         case 98371:
             // Head unit requests capability declaration + module list (Crelay wired flow).
             requestKeyframe(CWL("提前请求关键帧"))
-            // FIX1b: reserved exact values from Crelay static analysis (0x44=3, 0x4b=2, 0x51=1).
-            send(1, 65604, CarLifeProtoWriter().number(1, 1)
-                .bytes(2, CarLifeProtoWriter().number(1, 0).number(2, 1).data).data, frameType: 3)
-            send(1, 65611, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
-            send(1, 65617, Data(), frameType: 1)
-            // Crelay moduleRegister: {1:count, 2:{1:module, 2:status}...}, order 1,3,4,2, status 0.
-            var modules = CarLifeProtoWriter().number(1, 4)
-            for moduleID: Int64 in [1, 3, 4, 2] {
-                modules = modules.bytes(2, CarLifeProtoWriter().number(1, moduleID).number(2, 0).data)
-            }
-            send(1, 65574, modules.data, frameType: 3)
-            send(1, 65585, frameType: 3)
-            established(reason: CWL("能力声明已发送"))
+            sendCapabilityGroup()
         case 98343:
-            // HU statistical info: no reply expected; wait for HU info.
+            // FIX2 (2026-12-17): Crelay answers HU_INFO/STATISTIC with the same
+            // capability group as the 0x18043 subscription; Honda may never send
+            // 0x18043, so waiting for it deadlocks the handshake (in-car evidence).
             log?(CWL("车机统计包已收到"))
+            sendCapabilityGroup()
         case 98307:
-            sendDevice()
-            send(1, 65611, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
+            sendCapabilityGroup()
         case 98376:
             try require(deviceSent, "unexpected_phase")
             guard let challenge = try proto().text(1) else { throw CarLifeError.protocolViolation("malformed_protobuf") }
@@ -842,6 +832,24 @@ private final class Session {
             // Empty keepalives and unknown extension messages need no reply.
             break
         }
+    }
+
+    // Capability declaration group, byte-exact from Crelay static analysis
+    // (reserved 0x44=3, 0x4b=2, 0x51=1, 0x26=3, 0x31=3); sent once per session.
+    private func sendCapabilityGroup() {
+        guard !capabilitySent else { return }
+        capabilitySent = true
+        send(1, 65604, CarLifeProtoWriter().number(1, 1)
+            .bytes(2, CarLifeProtoWriter().number(1, 0).number(2, 1).data).data, frameType: 3)
+        send(1, 65611, CarLifeProtoWriter().number(1, 1).data, frameType: 2)
+        send(1, 65617, Data(), frameType: 1)
+        var modules = CarLifeProtoWriter().number(1, 4)
+        for moduleID: Int64 in [1, 3, 4, 2] {
+            modules = modules.bytes(2, CarLifeProtoWriter().number(1, moduleID).number(2, 0).data)
+        }
+        send(1, 65574, modules.data, frameType: 3)
+        send(1, 65585, frameType: 3)
+        established(reason: CWL("能力声明已发送"))
     }
 
     private func established(reason: String) {
