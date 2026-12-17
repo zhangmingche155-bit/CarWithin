@@ -4,6 +4,7 @@
 // CarlifeSession, CarlifeOutput, ReceiverProfile). Experimental; see THIRD_PARTY_NOTICES.txt.
 // 飞Car: USB (ExternalAccessory) transport only; Wi-Fi discovery/TCP removed 2026-12-15.
 import Foundation
+import AVFoundation
 import ExternalAccessory
 import CryptoKit
 import CommonCrypto
@@ -88,6 +89,33 @@ final class CarLifeOutput {
 
     func append(_ accessUnit: Data, codec: VideoCodec) {
         queue.async { [weak self] in self?.appendOnQueue(accessUnit, codec: codec) }
+    }
+
+    /// FIX3: decoded CarPlay audio -> 48 kHz stereo Int16 LE PCM for the head unit.
+    /// Called on the audio render queue; conversion is cheap linear resampling.
+    func appendAudio(_ buffer: AVAudioPCMBuffer) {
+        let frames = Int(buffer.frameLength)
+        let channels = Int(buffer.format.channelCount)
+        let rate = buffer.format.sampleRate
+        guard frames > 0, (1...2).contains(channels), rate > 0, let planes = buffer.floatChannelData else { return }
+        let outFrames = max(1, Int((Double(frames) * 48000.0 / rate).rounded()))
+        var pcm = Data(capacity: outFrames * 4)
+        for frame in 0..<outFrames {
+            let pos = Double(frame) * rate / 48000.0
+            let i0 = min(frames - 1, Int(pos)), i1 = min(frames - 1, i0 + 1)
+            let frac = Float(pos - Double(i0))
+            for channel in 0..<2 {
+                let plane = planes[min(channel, channels - 1)]
+                let value = plane[i0] * (1 - frac) + plane[i1] * frac
+                let bounded = value.isFinite ? min(1, max(-1, value)) : 0
+                var sample = Int16(bounded * 32767).littleEndian
+                withUnsafeBytes(of: &sample) { pcm.append(contentsOf: $0) }
+            }
+        }
+        queue.async { [weak self] in
+            guard let self, self.running, let session = self.session else { return }
+            session.audio(pcm: pcm)
+        }
     }
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
 
@@ -434,7 +462,7 @@ private final class Link: NSObject, StreamDelegate {
 
 // MARK: - Framing
 
-struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data; var frameType: Int = 0; var reserved: Int = 0 }
+struct CarLifeMessage { let channel: Int; let id: Int; var payload: Data; var frameType: Int = 0; var reserved: Int = 0; var timestamp: UInt32 = 0 }
 
 enum CarLifeError: LocalizedError {
     case protocolViolation(String)
@@ -458,7 +486,7 @@ enum CarLifeFraming {
             try require(message.payload.count <= 65535, "invalid_payload_length")
             data.appendBE(UInt16(message.payload.count)); data.appendBE(UInt16(truncatingIfNeeded: message.frameType))
         } else {
-            data.appendBE(UInt32(message.payload.count)); data.appendBE(UInt32(0))
+            data.appendBE(UInt32(message.payload.count)); data.appendBE(message.timestamp)
         }
         data.appendBE(UInt32(truncatingIfNeeded: message.id))
         data.append(message.payload)
@@ -662,7 +690,8 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手 FIX2 能力声明触发"
+        text += "，握手 FIX3 音频+按键，音频帧 \(audioFramesSent)"
+        if lastKeyCode >= 0 { text += "，末按键码 \(lastKeyCode)" }
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
@@ -689,6 +718,10 @@ private final class Session {
     private var lastKeyframeRequest = DispatchTime(uptimeNanoseconds: 0)
     private let createdAt = DispatchTime.now()
     private var framesSent = 0
+    private var audioPending = Data()
+    private var audioBytesSent: UInt64 = 0
+    private var audioFramesSent = 0
+    private var lastKeyCode: Int64 = -1
     private var waitingForKeyframe = true
     private var parameterSetsSent = false
     private var skips = 0
@@ -802,10 +835,11 @@ private final class Session {
             try require(authenticated, "unexpected_phase")
             // Crelay audio start sequence: sync, audio params (media ch), metadata, sync, sync,
             // module 3 on. Then flush any keyframe cached before handshake end.
+            // FIX3: Crelay start order FOREGROUND, metadata, FOREGROUND x2, params, module.
             send(1, 65563, frameType: 3)
-            send(3, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data)
-            send(1, 65589, Data()) // mediaMetadata 0x10035
+            send(1, 65589, CarLifeProtoWriter().text(1, "").text(2, "").text(3, "").text(4, "").text(5, "").data)
             send(1, 65563, frameType: 3); send(1, 65563, frameType: 3)
+            send(3, 65539, CarLifeProtoWriter().number(1, 48000).number(2, 2).number(3, 16).data, frameType: 3)
             send(1, 65574, CarLifeProtoWriter().number(1, 1)
                 .bytes(2, CarLifeProtoWriter().number(1, 3).number(2, 1).data).data, frameType: 3)
             streaming = true; waitingForKeyframe = true
@@ -826,8 +860,10 @@ private final class Session {
             do { try touch(message.payload, raw: message.id == 425998) }
             catch { log?(CWL("忽略无效触控数据")) }
         case 425992:
-            guard authenticated, let code = try? proto().number(1), let control = Self.control(forKey: code) else { break }
-            onControl?(control)
+            guard authenticated, let code = try? proto().number(1) else { break }
+            lastKeyCode = code
+            if let control = Self.control(forKey: code) { onControl?(control) }
+            else { log?(CWL("未知方向盘按键码 {1}", [String(code)])) }
         default:
             // Empty keepalives and unknown extension messages need no reply.
             break
@@ -914,6 +950,22 @@ private final class Session {
         if framesSent == 1 { onState?(CWL("CarLife：正在向车机 {1} 发送 CarPlay 画面", [String(describing: peer)])) }
     }
 
+    /// FIX3: PCM data frames, byte-exact from Crelay: channel 3, 4096-byte slices,
+    /// inner [len u32BE][timestamp_ms u32BE][serviceType 6 u16BE][reserved 3 u16BE][PCM].
+    func audio(pcm: Data) {
+        guard active, authenticated, streaming, let link = channels[3] else { return }
+        if link.pendingBytes > 512 * 1024 { audioPending.removeAll(); return }
+        audioPending.append(pcm)
+        while audioPending.count >= 4096 {
+            let chunk = Data(audioPending.prefix(4096))
+            audioPending.removeFirst(4096)
+            let stamp = UInt32(truncatingIfNeeded: audioBytesSent * 1000 / 192000)
+            guard send(3, 0x00060003, chunk, timestamp: stamp) else { return }
+            audioBytesSent += 4096
+            audioFramesSent += 1
+        }
+    }
+
     func tick() {
         guard active, profile != nil, txVariantLocked else { return }
         let now = DispatchTime.now().uptimeNanoseconds
@@ -937,14 +989,14 @@ private final class Session {
     }
 
     @discardableResult
-    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), frameType: Int = 0) -> Bool {
+    private func send(_ channel: Int, _ id: Int, _ payload: Data = Data(), frameType: Int = 0, timestamp: UInt32 = 0) -> Bool {
         guard active, let link = channels[channel] else { return false }
         do {
             // frameType is the inner-header reserved u16 (FIX1: MATCH=2, others=3).
             let reserved = frameType
-            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: reserved), encrypt: true)
+            let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: reserved, timestamp: timestamp), encrypt: true)
             link.write(try CarLifeFraming.encode(message), channel: channel)
-            if sentHistory.last != id { sentHistory.append(id); if sentHistory.count > 32 { sentHistory.removeFirst() } }
+            if id != 0x00060003, sentHistory.last != id { sentHistory.append(id); if sentHistory.count > 32 { sentHistory.removeFirst() } }
             lastSent = .now()
             return true
         } catch {
@@ -1017,9 +1069,13 @@ private final class Session {
         touches.removeAll(); onTouches?([])
     }
 
-    /// Android key codes are the only mapping this transport supplies; unknown keys stay local.
+    /// CarLife key codes (Crelay wired map): 14 back, 15 previous, 16 next.
+    /// Legacy Android codes kept as fallback; unknown codes are logged + shown in diagnostics.
     private static func control(forKey code: Int64) -> CarPlayControl? {
         switch code {
+        case 14: .back
+        case 15: .previous
+        case 16: .next
         case 3: .home
         case 4: .back
         case 19, 21: .knobPrevious
