@@ -310,7 +310,9 @@ final class CarLifeOutput {
 /// happens on the main thread; owner closures re-dispatch to the queue.
 private final class Link: NSObject, StreamDelegate {
     private let eaSession: EASession
-    private var outQueue: [Data] = []
+    /// FIX7: queue entries are tagged so stale audio can be dropped from the
+    /// shared FIFO without touching video/control packets or packet order.
+    private var outQueue: [(data: Data, droppableAudio: Bool)] = []
     /// TX outer-header variant for the on-car A/B rotation (see Session):
     /// 0 = channel in byte 0, 1 = big-endian channel + echo HU reserved bytes,
     /// 2 = channel in byte 0 + echo, 3 = big-endian channel, reserved 0 (USB6 format).
@@ -324,6 +326,10 @@ private final class Link: NSObject, StreamDelegate {
     var onData: ((Data) -> Void)?
     var onEnd: ((String) -> Void)?
     private(set) var pendingBytes = 0
+    /// FIX7 diagnostics: queued droppable-audio bytes and drop counters.
+    private(set) var pendingAudioBytes = 0
+    private(set) var droppedAudioFrames = 0
+    private(set) var droppedAudioBytes = 0
     /// Bytes the output stream actually accepted; proves writes leave the app.
     private(set) var txBytes = 0
     /// Bytes handed to write() (enqueued), vs txBytes actually accepted by the stream.
@@ -356,7 +362,7 @@ private final class Link: NSObject, StreamDelegate {
 
     private var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
 
-    func write(_ data: Data, channel: Int) {
+    func write(_ data: Data, channel: Int, droppableAudio: Bool = false) {
         var packet = Data(capacity: 8 + data.count)
         if outerMode != 2 {
             packet.append(contentsOf: [0, 0, 0, UInt8(channel)])
@@ -375,13 +381,34 @@ private final class Link: NSObject, StreamDelegate {
         }
         lock.lock()
         if outQueue.isEmpty { progressAt = .now() }
-        outQueue.append(packet)
+        outQueue.append((packet, droppableAudio))
         pendingBytes += packet.count
+        if droppableAudio { pendingAudioBytes += packet.count }
         enqueuedBytes += packet.count
         lock.unlock()
         // Stream writes only on the main thread (its run loop's thread).
         if Thread.isMainThread { drain() }
         else { DispatchQueue.main.async { [weak self] in self?.drain() } }
+    }
+
+    /// FIX7: cap queued audio so a backlog cannot pin playback seconds behind
+    /// realtime. Drops the OLDEST complete audio packets (never the head entry,
+    /// which may be partially written; never video/control), preserving the
+    /// relative order of everything that remains. Returns frames dropped.
+    @discardableResult
+    func trimDroppableAudio(capBytes: Int) -> Int {
+        lock.lock(); defer { lock.unlock() }
+        var dropped = 0
+        while pendingAudioBytes > capBytes {
+            guard let index = outQueue.indices.dropFirst().first(where: { outQueue[$0].droppableAudio }) else { break }
+            let packet = outQueue.remove(at: index).data
+            pendingBytes -= packet.count
+            pendingAudioBytes -= packet.count
+            droppedAudioFrames += 1
+            droppedAudioBytes += packet.count
+            dropped += 1
+        }
+        return dropped
     }
 
     /// Fallback pump (owner timer, 1s): EASession does not always re-fire
@@ -398,7 +425,8 @@ private final class Link: NSObject, StreamDelegate {
         // boundaries, and the head unit may parse per packet, so never coalesce
         // several framed packets into a single write (USB6 coalesced them).
         while !outQueue.isEmpty, output.hasSpaceAvailable {
-            let packet = outQueue[0]
+            let entry = outQueue[0]
+            let packet = entry.data
             let written = packet.withUnsafeBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
                 return output.write(base.assumingMemoryBound(to: UInt8.self), maxLength: packet.count)
@@ -407,9 +435,10 @@ private final class Link: NSObject, StreamDelegate {
                 lastWriteResult = written
                 txBytes += written
                 pendingBytes -= written
+                if entry.droppableAudio { pendingAudioBytes -= written }
                 progressAt = .now()
                 if written == packet.count { outQueue.removeFirst() }
-                else { outQueue[0] = Data(packet.dropFirst(written)); break }
+                else { outQueue[0] = (Data(packet.dropFirst(written)), entry.droppableAudio); break }
             } else {
                 lastWriteResult = written; writeFailures += 1
                 streamDiag = "写失败×\(writeFailures) ret=\(written) err=\(String(describing: output.streamError)) status=\(output.streamStatus.rawValue) space=\(output.hasSpaceAvailable)"
@@ -419,7 +448,7 @@ private final class Link: NSObject, StreamDelegate {
     }
 
     func cancel() {
-        lock.lock(); cancelled = true; outQueue = []; pendingBytes = 0; lock.unlock()
+        lock.lock(); cancelled = true; outQueue = []; pendingBytes = 0; pendingAudioBytes = 0; lock.unlock()
         // Close synchronously on the main thread (Crelay: close → remove
         // from main run loop → delegate nil) so a replacement EASession is
         // never created while the old streams are still closing.
@@ -702,7 +731,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手 FIX6 媒体ID修正，音频帧 \(audioFramesSent)，音频已发\(audioBytesSent / 1024)KB，车机音频应答×\(huAudioResponses)\(huAudioLastHex.isEmpty ? "" : "[\(huAudioLastHex)]")\(huPayloadDiag.isEmpty ? "" : "，车机载荷 \(huPayloadDiag)")"
+        text += "，握手 FIX7 音频降延迟，音频帧 \(audioFramesSent)，音频已发\(audioBytesSent / 1024)KB，音频待发\((channels[3]?.pendingAudioBytes ?? 0) / 1024)KB/估延迟\(String(format: "%.2f", Double(channels[3]?.pendingAudioBytes ?? 0) / 192000))s，音频丢弃×\(channels[3]?.droppedAudioFrames ?? 0)/\((channels[3]?.droppedAudioBytes ?? 0) / 1024)KB，车机音频应答×\(huAudioResponses)\(huAudioLastHex.isEmpty ? "" : "[\(huAudioLastHex)]")\(huPayloadDiag.isEmpty ? "" : "，车机载荷 \(huPayloadDiag)")"
         if lastKeyCode >= 0 { text += "，末按键码 \(lastKeyCode)" }
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
@@ -995,7 +1024,10 @@ private final class Session {
     func audio(pcm: Data) {
         guard active, authenticated, streaming, let link = channels[3] else { return }
         if !audioDeclaredForStream { sendAudioDeclaration() }
-        if link.pendingBytes > 512 * 1024 { audioPending.removeAll(); return }
+        // FIX7: FIX6 only dropped NEW audio once the shared queue passed
+        // 512 KiB (~2.73 s of PCM), so queued stale audio pinned playback
+        // 2-3 s behind realtime. Now cap queued audio at 96 KiB (~0.5 s)
+        // and drop the oldest queued audio to catch up to realtime.
         audioPending.append(pcm)
         while audioPending.count >= 4096 {
             let chunk = Data(audioPending.prefix(4096))
@@ -1005,6 +1037,7 @@ private final class Session {
             audioBytesSent += 4096
             audioFramesSent += 1
         }
+        link.trimDroppableAudio(capBytes: 96 * 1024)
     }
 
     func tick() {
@@ -1036,7 +1069,7 @@ private final class Session {
             // frameType is the inner-header reserved u16 (FIX1: MATCH=2, others=3).
             let reserved = frameType
             let message = try crypto.transform(CarLifeMessage(channel: channel, id: id, payload: payload, frameType: reserved, timestamp: timestamp), encrypt: true)
-            link.write(try CarLifeFraming.encode(message), channel: channel)
+            link.write(try CarLifeFraming.encode(message), channel: channel, droppableAudio: id == 0x00030006)
             if id != 0x00030006, sentHistory.last != id { sentHistory.append(id); if sentHistory.count > 32 { sentHistory.removeFirst() } }
             lastSent = .now()
             return true
