@@ -731,7 +731,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手 FIX7 音频降延迟，音频帧 \(audioFramesSent)，音频已发\(audioBytesSent / 1024)KB，音频待发\((channels[3]?.pendingAudioBytes ?? 0) / 1024)KB/估延迟\(String(format: "%.2f", Double(channels[3]?.pendingAudioBytes ?? 0) / 192000))s，音频丢弃×\(channels[3]?.droppedAudioFrames ?? 0)/\((channels[3]?.droppedAudioBytes ?? 0) / 1024)KB，车机音频应答×\(huAudioResponses)\(huAudioLastHex.isEmpty ? "" : "[\(huAudioLastHex)]")\(huPayloadDiag.isEmpty ? "" : "，车机载荷 \(huPayloadDiag)")"
+        text += "，握手 FIX8 音频降延迟128K，音频帧 \(audioFramesSent)，音频已发\(audioBytesSent / 1024)KB，音频待发\((channels[3]?.pendingAudioBytes ?? 0) / 1024)KB/估延迟\(String(format: "%.2f", Double(channels[3]?.pendingAudioBytes ?? 0) / 192000))s，音频丢弃×\(channels[3]?.droppedAudioFrames ?? 0)/\((channels[3]?.droppedAudioBytes ?? 0) / 1024)KB，车机音频应答×\(huAudioResponses)\(huAudioLastHex.isEmpty ? "" : "[\(huAudioLastHex)]")\(huPayloadDiag.isEmpty ? "" : "，车机载荷 \(huPayloadDiag)")"
         if lastKeyCode >= 0 { text += "，末按键码 \(lastKeyCode)" }
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
@@ -1026,8 +1026,11 @@ private final class Session {
         if !audioDeclaredForStream { sendAudioDeclaration() }
         // FIX7: FIX6 only dropped NEW audio once the shared queue passed
         // 512 KiB (~2.73 s of PCM), so queued stale audio pinned playback
-        // 2-3 s behind realtime. Now cap queued audio at 96 KiB (~0.5 s)
-        // and drop the oldest queued audio to catch up to realtime.
+        // 2-3 s behind realtime. Cap queued audio and drop the oldest
+        // queued audio to catch up to realtime.
+        // FIX8: cap 96 KiB (~0.5 s) -> 128 KiB (~0.67 s); FIX7 latency was
+        // fine in-car but slight stutter remained, so trade a little
+        // latency for fewer drop-oldest jumps.
         audioPending.append(pcm)
         while audioPending.count >= 4096 {
             let chunk = Data(audioPending.prefix(4096))
@@ -1037,7 +1040,7 @@ private final class Session {
             audioBytesSent += 4096
             audioFramesSent += 1
         }
-        link.trimDroppableAudio(capBytes: 96 * 1024)
+        link.trimDroppableAudio(capBytes: 128 * 1024)
     }
 
     func tick() {

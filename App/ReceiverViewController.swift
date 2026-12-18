@@ -3604,19 +3604,14 @@ extension ReceiverViewController {
             var connection: [SettingsRow] = [
                 .page(CWL("使用说明"), icon: ("book.fill", .systemOrange)) { [unowned self] in self.usagePage() }
             ]
-            if needsNetworkDetails {
-                connection.append(.page(CWL("Wi-Fi 与网络"), icon: ("wifi", .systemBlue), detail: { [unowned self] in
-                    self.running || self.waitingForNetwork ? nil : CWL("添加")
-                }) { [unowned self] in self.wifiForm(adding: true) })
-            }
+            // FIX8: mingche 只用固定 CR-V CarLife 输出，设置页不再显示
+            // 「Wi-Fi 与网络」「当前输出」「输出设置」入口（底层输出逻辑保留）。
             connection.append(.page(CWL("Wi-Fi 预设"), icon: ("list.bullet", .systemBlue), detail: { WiFiPresetStore.selected()?.ssid ?? CWL("未选择") }) { [unowned self] in self.presetsPage() })
-            connection.append(.control(CWL("当前输出"), icon: ("point.3.connected.trianglepath.dotted", .systemIndigo), headUnitOutput))
             if supportsNinebotVehicle {
                 connection.append(.page(CWL("车辆配对"), icon: ("scooter", .systemBlue), detail: { [unowned self] in
                     self.ninebotVehicle?.garage.selected?.name ?? CWL("未选车辆")
                 }) { [unowned self] in self.ninebotVehiclePage() })
             }
-            connection.append(.page(CWL("输出设置"), icon: ("slider.horizontal.3", .systemGray)) { [unowned self] in self.headUnitPage() })
             if outputMode == .browser {
                 connection.append(.page(CWL("HTTPS 设置"), icon: ("lock.shield", .systemBlue)) { [unowned self] in self.httpsSettingsPage() })
             }
