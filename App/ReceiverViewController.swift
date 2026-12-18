@@ -356,6 +356,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     private let connectionHelp = UILabel()
     private let logView = UITextView()
     private let debugModeSwitch = UISwitch()
+    /// FIX7: phone preview is off for daily CarLife use; this test switch shows it on demand.
+    /// Deliberately not persisted: every launch starts with the preview hidden.
+    private let previewTestSwitch = UISwitch()
     private let videoSurface = H264Surface()
     private let inlineVideoContainer = UIView()
     private var inlineVideoConstraints: [NSLayoutConstraint] = []
@@ -554,6 +557,28 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     }
     /// 仪表自己出画面时，本机预览只是额外负担：离开 App 后暂停解码，也不再开画中画。
     private var pausesLocalPreviewWhenInactive: Bool { outputMode == .zeehoSEPlus || outputMode == .zeehoAE4i || outputMode == .zeehoAE5i || outputMode == .zeehoAE6 || outputMode == .zeehoAE3 }
+    /// FIX7: in CarLife mode the head unit shows the picture, so the phone preview stays
+    /// hidden (and undecoded locally) unless the test switch is on. Other outputs
+    /// keep their preview. CarLife streaming/audio/touch are fed before the local gate in
+    /// NativeReceiver, so hiding the preview cannot affect them.
+    private var localPreviewHidden: Bool { outputMode == .carLife && !previewTestSwitch.isOn }
+    private func applyLocalPreviewVisibility(requestKeyframe: Bool = false) {
+        receiver.setLocalVideoEnabled(!localPreviewHidden)
+        if localPreviewHidden {
+            hideFullscreen()
+            inlineVideoContainer.isHidden = true
+            videoActions.isHidden = true
+            videoSurface.reset()
+        } else if running, displayedVideo {
+            inlineVideoContainer.isHidden = false
+            videoActions.isHidden = false
+            if requestKeyframe { receiver.requestKeyFrame(reason: CWL("显示预览（测试）")) }
+        }
+    }
+    @objc private func previewTestChanged() {
+        applyLocalPreviewVisibility(requestKeyframe: previewTestSwitch.isOn)
+        log(previewTestSwitch.isOn ? CWL("预览已显示（测试）") : CWL("预览已关闭，车机画面不受影响"))
+    }
     /// NS125LA 实车上，关闭音频能力时 iPhone 没有请求视频流。
     private var audioRequiredForInstrument: Bool { outputMode == .sundiroNS125LA || outputMode == .zongshenRT150E || outputMode == .ufr150vvl || outputMode.motorcycleProfile?.pxcProfile.pxcVariant == .easyConnLegacy }
     private let carLinkHeadUnitAddressField = UITextField()
@@ -1139,6 +1164,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         }
         receiver.onVideo = { [weak self] data, codec in
             guard let self, self.running else { return }
+            if self.localPreviewHidden { return } // FIX7: frames in flight when preview was hidden.
             if self.outputMode == .airPlay { self.airPlayLastVideoAt = ProcessInfo.processInfo.systemUptime }
             // Nothing local is visible in the background without PiP: save the decoding work.
             // The browser output is fed before this callback and keeps running.
@@ -1176,6 +1202,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         videoSurface.onLog = { [weak self] in self?.log($0) }
         videoSurface.onKeyframeNeeded = { [weak self] reason in
             guard let self else { return }
+            if self.localPreviewHidden { return } // FIX7: no preview, no preview keyframe requests.
             if self.pausesLocalPreviewWhenInactive, UIApplication.shared.applicationState != .active { return }
             // In the background without PiP nothing is drawn locally; asking for keyframes then
             // would only bloat the browser stream with repeated IDRs.
@@ -2318,6 +2345,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if keepAliveSwitch.isOn { keepAlive.start() }
             view.endEditing(true)
             running = true; modeControl.isEnabled = false; setEditing(false)
+            applyLocalPreviewVisibility() // FIX7: gate local preview before frames arrive.
             startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
             startButton.configuration?.image = UIImage(systemName: "stop.fill")
             statusLabel.text = CWL("正在启动本机 CarPlay…")
@@ -2332,6 +2360,15 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 self.log("本机 CarPlay 启动计时：收到首个视频关键帧，累计 \(elapsed) ms")
                 self.sameDevice.didReceiveVideo()
                 self.updateProjectionActivity("video")
+                if self.localPreviewHidden, !self.displayedVideo {
+                    // FIX7: preview hidden, but the session is live on the head unit.
+                    self.displayedVideo = true
+                    self.statusLabel.text = CWL("正在投送到车机（预览已关）")
+                    self.clearStartupHint()
+                    self.networkStartupTask?.cancel()
+                    self.networkStartupTask = nil
+                    self.controlBar.isHidden = false
+                }
             }
             receiver.onListening = { [weak self] port in
                 guard let self, self.running, self.localStartupID == startupID else { return }
@@ -2574,6 +2611,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         skippedLocalVideo = false
         videoActions.isHidden = true; controlBar.isHidden = true
         displayedVideo = false; didRequestImmediatePiP = false
+        receiver.setLocalVideoEnabled(true) // FIX7: reset preview gate; start re-applies it.
         receiver.onListening = nil; bluetooth.stop(); sameDevice.stop(); controlBrowser.stop(); receiver.stop()
         receiverBrowser.stop()
         modeControl.isEnabled = true
@@ -2805,7 +2843,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
         }
         pictureInPicture.returnedToForeground()
-        receiver.setLocalVideoEnabled(true)
+        receiver.setLocalVideoEnabled(!localPreviewHidden) // FIX7
         if running { UIApplication.shared.isIdleTimerDisabled = true }
         resumeLocalVideo()
         pictureInPicture.contentDidChange()
@@ -2963,7 +3001,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         return image.pngData()
     }()
     private func resumeLocalVideo() {
-        guard running else { return }
+        guard running, !localPreviewHidden else { return } // FIX7
         videoSurface.resumeAfterBackground(skippedFrames: skippedLocalVideo)
         skippedLocalVideo = false
     }
@@ -3047,6 +3085,8 @@ extension ReceiverViewController {
         }
         debugModeSwitch.isOn = LocalDiagnosticLog.isDebugModeEnabled
         debugModeSwitch.addTarget(self, action: #selector(debugModeChanged), for: .valueChanged)
+        previewTestSwitch.isOn = false // FIX7: preview hidden by default, every launch.
+        previewTestSwitch.addTarget(self, action: #selector(previewTestChanged), for: .valueChanged)
         let defaults = UserDefaults.standard
         if !defaults.bool(forKey: "didApplyLeftHandDefaultV2") {
             defaults.set(false, forKey: "rightHandDrive"); defaults.set(true, forKey: "didApplyLeftHandDefaultV2")
@@ -3599,7 +3639,8 @@ extension ReceiverViewController {
                     .page(CWL("车辆名称与按钮"), icon: ("car.fill", .systemTeal)) { [unowned self] in self.vehiclePage() },
                     .page(CWL("车把按键（实验）"), icon: ("gamecontroller", .systemBlue)) { [unowned self] in self.handlebarPage() }
                 ]),
-                SettingsSection(CWL("诊断与实验"), [
+                SettingsSection(CWL("诊断与实验"), footer: CWL("日常使用时手机不显示车机预览画面，省电且不占屏幕；需要测试时打开「显示预览（测试）」即可，车机画面和声音不受影响。"), [
+                    .control(CWL("显示预览（测试）"), icon: ("eye.fill", .systemTeal), previewTestSwitch),
                     .page(CWL("诊断与实验"), icon: ("stethoscope", .systemTeal), detail: {
                         LocalDiagnosticLog.isDebugModeEnabled ? CWL("调试模式已开启") : nil
                     }) { [unowned self] in self.diagnosticsPage() }
