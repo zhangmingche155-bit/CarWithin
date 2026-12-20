@@ -359,6 +359,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// FIX7: phone preview is off for daily CarLife use; this test switch shows it on demand.
     /// Deliberately not persisted: every launch starts with the preview hidden.
     private let previewTestSwitch = UISwitch()
+    /// 3.0.1 界面：CarLife 显示区默认折叠成小条，点开才显示卡片与预览。
+    private let carLifeCollapseButton = UIButton(type: .system)
+    private var carLifeExpanded = false
+    private var carLifeAreaCollapsed: Bool { outputMode == .carLife && !carLifeExpanded }
     private let videoSurface = H264Surface()
     private let inlineVideoContainer = UIView()
     private var inlineVideoConstraints: [NSLayoutConstraint] = []
@@ -561,18 +565,52 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
     /// hidden (and undecoded locally) unless the test switch is on. Other outputs
     /// keep their preview. CarLife streaming/audio/touch are fed before the local gate in
     /// NativeReceiver, so hiding the preview cannot affect them.
-    private var localPreviewHidden: Bool { outputMode == .carLife && !previewTestSwitch.isOn }
+    private var localPreviewHidden: Bool { outputMode == .carLife && !previewTestSwitch.isOn && !carLifeExpanded }
     private func applyLocalPreviewVisibility(requestKeyframe: Bool = false) {
         receiver.setLocalVideoEnabled(!localPreviewHidden)
         if localPreviewHidden {
             hideFullscreen()
             inlineVideoContainer.isHidden = true
             videoActions.isHidden = true
+            if carLifeAreaCollapsed { controlBar.isHidden = true }
             videoSurface.reset()
         } else if running, displayedVideo {
             inlineVideoContainer.isHidden = false
             videoActions.isHidden = false
+            controlBar.isHidden = false
             if requestKeyframe { receiver.requestKeyFrame(reason: CWL("显示预览（测试）")) }
+        }
+    }
+    /// 3.0.1：折叠/展开 CarLife 显示区。折叠时预览不解码（省电），展开才显示并请求关键帧。
+    private func applyCarLifeCollapse() {
+        var config = carLifeCollapseButton.configuration ?? .tinted()
+        config.title = CWL("CarLife 显示")
+        config.image = UIImage(systemName: carLifeExpanded ? "chevron.up" : "chevron.down")
+        config.imagePlacement = .trailing
+        config.imagePadding = 6
+        carLifeCollapseButton.configuration = config
+        carLifeCollapseButton.accessibilityValue = carLifeExpanded ? CWL("已展开") : CWL("已折叠")
+        refreshVideoOutputSummary()
+        applyLocalPreviewVisibility(requestKeyframe: carLifeExpanded)
+        if carLifeAreaCollapsed {
+            inlineVideoContainer.isHidden = true
+            videoActions.isHidden = true
+            controlBar.isHidden = true
+        } else if running, displayedVideo {
+            controlBar.isHidden = false
+        }
+    }
+    @objc private func toggleCarLifeCollapse() {
+        carLifeExpanded.toggle()
+        UIView.animate(withDuration: 0.25) { self.applyCarLifeCollapse(); self.view.layoutIfNeeded() }
+    }
+    /// 长按状态行调出诊断日志（FIX9 诊断行在日志里，实车截图用）。
+    @objc private func openLogFromStatus(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        revealSettings()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let navigation = self.settingsNavigation else { return }
+            navigation.pushViewController(self.logPage(), animated: true)
         }
     }
     @objc private func previewTestChanged() {
@@ -869,6 +907,10 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         startupHint.numberOfLines = 0
         startupHint.adjustsFontForContentSizeCategory = true
         startupHint.isHidden = true
+        // 3.0.1 界面：顶部只留状态一行 + 开始/停止按钮，其他小字全部隐藏。
+        [titleStack, explanation, startupHint, connectionHelp, networkSummary].forEach { $0.isHidden = true }
+        statusRow.isUserInteractionEnabled = true
+        statusRow.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(openLogFromStatus)))
         let heroStack = UIStackView(arrangedSubviews: [titleStack, explanation, statusRow, startupHint, connectionHelp, receiverPicker, networkSummary])
         heroStack.axis = .vertical; heroStack.spacing = 14
         heroStack.isLayoutMarginsRelativeArrangement = true
@@ -883,7 +925,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         applyAppearance()
         refreshVideoOutputSummary()
 
-        startButton.configuration = .filled(); startButton.setTitle(CWL("启动本机 CarPlay"), for: .normal)
+        startButton.configuration = .filled(); startButton.setTitle(CWL("开始连接"), for: .normal)
         startButton.addTarget(self, action: #selector(toggleReceiver), for: .touchUpInside)
         startButton.configuration?.cornerStyle = .large
         startButton.configuration?.image = UIImage(systemName: "play.fill")
@@ -953,6 +995,14 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         carLifeSettings.configuration?.title = CWL("连接设置")
         carLifeSettings.addAction(UIAction { [weak self] _ in self?.revealSettings(output: true) }, for: .touchUpInside)
         carLifeCard.addArrangedSubview(carLifeSettings)
+        carLifeCollapseButton.configuration = .tinted()
+        carLifeCollapseButton.configuration?.title = CWL("CarLife 显示")
+        carLifeCollapseButton.configuration?.image = UIImage(systemName: "chevron.down")
+        carLifeCollapseButton.configuration?.imagePlacement = .trailing
+        carLifeCollapseButton.configuration?.imagePadding = 6
+        carLifeCollapseButton.contentHorizontalAlignment = .leading
+        carLifeCollapseButton.addTarget(self, action: #selector(toggleCarLifeCollapse), for: .touchUpInside)
+        stack.addArrangedSubview(carLifeCollapseButton)
         stack.addArrangedSubview(carLifeCard)
         configureConnectionCard(carLinkCard, title: "CarLink", symbol: "car.rear.fill", color: .systemIndigo,
             instructions: CWL("加入车机可访问的 Wi-Fi，打开车机上的 ICCOA CarLink，再启动 CarPlay。"), status: carLinkCardStatus)
@@ -1761,7 +1811,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if !running { updateTailingStatus(CWL("等待启动 CarPlay · 仪表 IP：{1}", [tailingAddressField.text ?? "192.168.1.1"])) }
         }
         carLinkCard.isHidden = !showsLocalOutput || outputMode != .carLinkDirect
-        carLifeCard.isHidden = !showsLocalOutput || outputMode != .carLife
+        carLifeCollapseButton.isHidden = !showsLocalOutput || outputMode != .carLife
+        carLifeCard.isHidden = !showsLocalOutput || outputMode != .carLife || !carLifeExpanded
         airPlayCard.isHidden = !showsLocalOutput || outputMode != .airPlay
         browserCard.isHidden = outputMode != .browser || !videoOutputSwitch.isOn
         guard outputMode == .browser, videoOutputSwitch.isOn else { return }
@@ -2346,9 +2397,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             view.endEditing(true)
             running = true; modeControl.isEnabled = false; setEditing(false)
             applyLocalPreviewVisibility() // FIX7: gate local preview before frames arrive.
-            startButton.setTitle(CWL("停止 CarPlay"), for: .normal)
+            startButton.setTitle(CWL("停止连接"), for: .normal)
             startButton.configuration?.image = UIImage(systemName: "stop.fill")
-            statusLabel.text = CWL("正在启动本机 CarPlay…")
+            statusLabel.text = CWL("正在连接…")
             updateProjectionActivity(restartingAutomatically ? "reconnecting" : "connecting")
             refreshHandlebarBluetooth()
             UIApplication.shared.isIdleTimerDisabled = true
@@ -2363,11 +2414,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                 if self.localPreviewHidden, !self.displayedVideo {
                     // FIX7: preview hidden, but the session is live on the head unit.
                     self.displayedVideo = true
-                    self.statusLabel.text = CWL("正在投送到车机（预览已关）")
+                    self.statusLabel.text = CWL("正在投送")
                     self.clearStartupHint()
                     self.networkStartupTask?.cancel()
                     self.networkStartupTask = nil
-                    self.controlBar.isHidden = false
+                    self.controlBar.isHidden = self.carLifeAreaCollapsed
                 }
             }
             receiver.onListening = { [weak self] port in
@@ -2636,7 +2687,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             guard let self, self.startupHintGeneration == generation, self.running,
                   !self.displayedVideo, self.modeControl.selectedSegmentIndex == 1 else { return }
             self.startupHint.text = CWL("连接较久时，可尝试在系统设置中关闭再打开 Wi-Fi。当前仍在继续连接。")
-            self.startupHint.isHidden = false
+            self.startupHint.isHidden = true // 3.0.1：小字不显示
         }
         startupHintTask = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: task)
@@ -2775,8 +2826,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         refreshVideoOutputSummary()
         startButton.isEnabled = identity != nil
         startButton.configuration?.image = UIImage(systemName: "play.fill")
-        startButton.setTitle(remote ? CWL("连接到 iPad") : local ? CWL("启动本机 CarPlay") : CWL("启动 CarPlay 接收屏"), for: .normal)
-        statusLabel.text = identity == nil ? CWL("需要导入 MFi 身份") : remote ? CWL("请选择接收端") : CWL("准备就绪")
+        startButton.setTitle(remote ? CWL("连接到 iPad") : local ? CWL("开始连接") : CWL("启动 CarPlay 接收屏"), for: .normal)
+        statusLabel.text = identity == nil ? CWL("需要导入 MFi 身份") : remote ? CWL("请选择接收端") : CWL("已停止")
         refreshCurrentNetwork(requestPermission: false)
     }
     private func setEditing(_ value: Bool) {
