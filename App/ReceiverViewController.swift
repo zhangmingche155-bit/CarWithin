@@ -548,24 +548,17 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         return vehiclePresets.indices.contains(index) ? vehiclePresets[index].preset : nil
     }
 
-    private var outputMode: HeadUnitOutput {
-        if let importedVehicle {
-            switch importedVehicle.engine {
-            case .ninebotFiveV1: return .ninebot
-            case .ninebotSevenV1: return .ninebotSeven
-            case .declaredJPEGV1: return .declaredProtocol
-            }
-        }
-        let index = headUnitOutput.selectedSegmentIndex
-        return HeadUnitOutput.menuOrder.indices.contains(index) ? HeadUnitOutput.menuOrder[index] : .browser
-    }
+    /// 3.0.2: 飞Car 只做 CarLife 输出。网页版输出只是测试备选，已移除入口；
+    /// 输出固定为 CarLife，不再读菜单选择/旧偏好/导入预设。
+    private var outputMode: HeadUnitOutput { .carLife }
     /// 仪表自己出画面时，本机预览只是额外负担：离开 App 后暂停解码，也不再开画中画。
     private var pausesLocalPreviewWhenInactive: Bool { outputMode == .zeehoSEPlus || outputMode == .zeehoAE4i || outputMode == .zeehoAE5i || outputMode == .zeehoAE6 || outputMode == .zeehoAE3 }
     /// FIX7: in CarLife mode the head unit shows the picture, so the phone preview stays
     /// hidden (and undecoded locally) unless the test switch is on. Other outputs
     /// keep their preview. CarLife streaming/audio/touch are fed before the local gate in
     /// NativeReceiver, so hiding the preview cannot affect them.
-    private var localPreviewHidden: Bool { outputMode == .carLife && !previewTestSwitch.isOn && !carLifeExpanded }
+    /// 3.0.2: 不需要预览画面（预览只是网页输出测试时用的）。本地永不解码，省电。
+    private var localPreviewHidden: Bool { true }
     private func applyLocalPreviewVisibility(requestKeyframe: Bool = false) {
         receiver.setLocalVideoEnabled(!localPreviewHidden)
         if localPreviewHidden {
@@ -832,10 +825,9 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             let arguments = ProcessInfo.processInfo.arguments
             let pages: [String: () -> UIViewController] = [
                 "display": displayPage, "screens": screensPage, "wifi": wifiPage, "presets": presetsPage,
-                "vehicle": vehiclePage, "sound": soundPage, "output": headUnitPage,
-                "tailing": { [unowned self] in self.headUnitOutput.selectedSegmentIndex = HeadUnitOutput.tailing.menuIndex; self.refreshVideoOutputSummary(); return self.headUnitPage() },
-                "web": headUnitPage, "log": logPage, "debug": debugModePage, "lab": diagnosticsPage, "about": aboutPage,
-                "usage": usagePage, "updates": aboutPage, "https": httpsSettingsPage,
+                "vehicle": vehiclePage, "sound": soundPage,
+                "log": logPage, "debug": debugModePage, "lab": diagnosticsPage, "about": aboutPage,
+                "usage": usagePage, "updates": aboutPage,
 ]
             if arguments.indices.contains(index + 1), let make = pages[arguments[index + 1]] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
@@ -1230,7 +1222,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     self.clearStartupHint()
                     self.networkStartupTask?.cancel()
                     self.networkStartupTask = nil
-                    self.videoActions.isHidden = false; self.controlBar.isHidden = false
+                    self.videoActions.isHidden = true; self.controlBar.isHidden = true // 3.0.2: no preview
                     self.pictureInPictureButton.isHidden = self.pausesLocalPreviewWhenInactive
                     self.log(CWL("视频已送入本机显示层"))
                     if UIDevice.current.userInterfaceIdiom == .pad { self.showFullscreen() }
@@ -1811,10 +1803,12 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
             if !running { updateTailingStatus(CWL("等待启动 CarPlay · 仪表 IP：{1}", [tailingAddressField.text ?? "192.168.1.1"])) }
         }
         carLinkCard.isHidden = !showsLocalOutput || outputMode != .carLinkDirect
-        carLifeCollapseButton.isHidden = !showsLocalOutput || outputMode != .carLife
-        carLifeCard.isHidden = !showsLocalOutput || outputMode != .carLife || !carLifeExpanded
-        airPlayCard.isHidden = !showsLocalOutput || outputMode != .airPlay
-        browserCard.isHidden = outputMode != .browser || !videoOutputSwitch.isOn
+        // 3.0.2: 主界面只留状态一行 + 开始/停止连接按钮。折叠显示区、CarLife 卡、
+        // 网页输出卡全部移除显示（底层对象保留仅为编译兼容，永不出现）。
+        carLifeCollapseButton.isHidden = true
+        carLifeCard.isHidden = true
+        airPlayCard.isHidden = true
+        browserCard.isHidden = true
         guard outputMode == .browser, videoOutputSwitch.isOn else { return }
         refreshBrowserAddressLabels()
         secureBrowserDisclosure.configuration?.image = UIImage(systemName: httpsExpanded ? "chevron.up" : "chevron.down")
@@ -2418,7 +2412,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
                     self.clearStartupHint()
                     self.networkStartupTask?.cancel()
                     self.networkStartupTask = nil
-                    self.controlBar.isHidden = self.carLifeAreaCollapsed
+                    self.controlBar.isHidden = true // 3.0.2: no preview/control bar
                 }
             }
             receiver.onListening = { [weak self] port in
@@ -2662,7 +2656,7 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate 
         skippedLocalVideo = false
         videoActions.isHidden = true; controlBar.isHidden = true
         displayedVideo = false; didRequestImmediatePiP = false
-        receiver.setLocalVideoEnabled(true) // FIX7: reset preview gate; start re-applies it.
+        receiver.setLocalVideoEnabled(false) // 3.0.2: no phone preview, ever.
         receiver.onListening = nil; bluetooth.stop(); sameDevice.stop(); controlBrowser.stop(); receiver.stop()
         receiverBrowser.stop()
         modeControl.isEnabled = true
@@ -3143,7 +3137,7 @@ extension ReceiverViewController {
             defaults.set(false, forKey: "rightHandDrive"); defaults.set(true, forKey: "didApplyLeftHandDefaultV2")
         }
         if !defaults.bool(forKey: "didApplyBrowserDefaultV3") {
-            defaults.set(true, forKey: "videoOutputEnabled"); defaults.set(60, forKey: "displayMaxFPS")
+            defaults.set(false, forKey: "videoOutputEnabled"); defaults.set(60, forKey: "displayMaxFPS") // 3.0.2: web output removed
             defaults.set(true, forKey: "didApplyBrowserDefaultV3")
         }
         defaults.set(false, forKey: "rightHandDrive") // Fixed left-hand drive.
@@ -3188,17 +3182,10 @@ extension ReceiverViewController {
         automaticVehiclePresetUpdate.isOn = defaults.object(forKey: Self.vehiclePresetAutoUpdateKey) as? Bool ?? true
         automaticVehiclePresetUpdate.addTarget(self, action: #selector(vehiclePresetUpdateSwitchChanged), for: .valueChanged)
         reloadVehiclePresets()
-        let savedOutput = defaults.object(forKey: "headUnitOutputV2") as? Int
-        let previousOutput = defaults.object(forKey: "headUnitOutput") as? Int
-        let legacyOutput: HeadUnitOutput = defaults.bool(forKey: "carLifeEnabled") ? .carLife : .browser
-        let migratedOutput = previousOutput.map { $0 == 1 ? HeadUnitOutput.carLife : .browser } ?? legacyOutput
-        let restoredOutput = savedOutput.flatMap(HeadUnitOutput.init(rawValue:)) ?? migratedOutput
-        // Retired output IDs stay reserved so existing preferences cannot select a different vehicle.
-        headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.firstIndex(of: restoredOutput) ?? HeadUnitOutput.browser.menuIndex
-        if let id = defaults.string(forKey: "importedVehiclePresetID"),
-           let index = vehiclePresets.firstIndex(where: { $0.id == id }) {
-            headUnitOutput.selectedSegmentIndex = HeadUnitOutput.menuOrder.count + index
-        }
+        // 3.0.2: 输出固定 CarLife，旧偏好/导入预设不再决定输出。
+        headUnitOutput.selectedSegmentIndex = HeadUnitOutput.carLife.menuIndex
+        defaults.set(HeadUnitOutput.carLife.rawValue, forKey: "headUnitOutputV2")
+        defaults.removeObject(forKey: "importedVehiclePresetID")
         headUnitOutput.addTarget(self, action: #selector(headUnitOutputChanged), for: .valueChanged)
         for (field, key) in [(zeehoAddressField, "zeehoAddress"), (zeehoSEPlusAddressField, "zeehoSEPlusAddress"), (qjZeehoAddressField, "qjZeehoAddress")] {
             field.text = defaults.string(forKey: key) ?? "192.168.0.1"
@@ -3268,7 +3255,8 @@ extension ReceiverViewController {
         carLifeAddressField.addTarget(self, action: #selector(saveHeadUnitOutput), for: .editingDidEnd)
         updateCarLifeStatus(CWL("等待启动 CarPlay。"))
         updateAirPlayStatus(CWL("等待启动 CarPlay。"))
-        videoOutputSwitch.isOn = defaults.object(forKey: "videoOutputEnabled") as? Bool ?? true
+        videoOutputSwitch.isOn = false // 3.0.2: 网页版输出已移除，永不开启
+        defaults.set(false, forKey: "videoOutputEnabled")
         videoOutputSwitch.addTarget(self, action: #selector(videoOutputToggled), for: .valueChanged)
         videoOutputPortField.text = String(defaults.object(forKey: "videoOutputPort") as? Int ?? 9888)
         secureVideoOutputPortField.text = (defaults.object(forKey: "secureVideoOutputPort") as? Int).map { String($0) }
@@ -3302,8 +3290,8 @@ extension ReceiverViewController {
     }
 
     @objc private func saveHeadUnitOutput() {
-        UserDefaults.standard.set(importedVehicle?.id, forKey: "importedVehiclePresetID")
-        UserDefaults.standard.set(importedVehicle == nil ? outputMode.rawValue : HeadUnitOutput.browser.rawValue, forKey: "headUnitOutputV2")
+        UserDefaults.standard.removeObject(forKey: "importedVehiclePresetID")
+        UserDefaults.standard.set(HeadUnitOutput.carLife.rawValue, forKey: "headUnitOutputV2")
         UserDefaults.standard.set(carLinkHeadUnitAddressField.text ?? "", forKey: "carLinkHeadUnitAddress")
         UserDefaults.standard.set(carLifeAddressField.text ?? "", forKey: "carLifeAddress")
         UserDefaults.standard.set(zeehoAddressField.text ?? "", forKey: "zeehoAddress")
@@ -3561,7 +3549,8 @@ extension ReceiverViewController {
         })
         navigation.presentationController?.delegate = self
         if wifi { navigation.pushViewController(wifiPage(), animated: false) }
-        if output { navigation.pushViewController(headUnitPage(), animated: false) }
+        // 3.0.2: 输出固定 CarLife，无输出设置页入口（output 参数保留兼容调用方）。
+        _ = output
         if vehicle, supportsNinebotVehicle { navigation.pushViewController(ninebotVehiclePage(), animated: false) }
         settingsNavigation = navigation
         present(navigation, animated: true)
@@ -3581,7 +3570,7 @@ extension ReceiverViewController {
         SettingsPageController(title: title, build: build)
     }
     private func ninebotVehiclePage() -> UIViewController {
-        guard let ninebotVehicle else { return headUnitPage() }
+        guard let ninebotVehicle else { return logPage() } // 3.0.2: no output page
         let controller = UIHostingController(rootView: NinebotVehiclePairingView(
             connection: ninebotVehicle, locked: running || waitingForNetwork
         ))
@@ -3616,19 +3605,15 @@ extension ReceiverViewController {
                     .guide(CWL("选择同名预设"), icon: ("list.bullet", .systemBlue),
                            CWL("回到 飞Car，在「Wi-Fi 预设」选择刚连的网络。第一次用，在「Wi-Fi 与网络」添加。"))
                 ]),
-                SettingsSection(CWL("2. 选一种输出"), [
-                    .guide(CWL("浏览器"), icon: ("globe", .systemTeal),
-                           CWL("车机连同一个 Wi-Fi。在「当前输出」选浏览器，启动 CarPlay，再用车机打开首页显示的 HTTP 地址。")),
-                    .guide(CWL("车机或仪表"), icon: ("car.fill", .systemIndigo),
-                           CWL("使用仪表时先加入仪表 Wi-Fi，再按首页连接卡的顺序操作。CarLife 先打开车机上的 CarLife；AirPlay 在首页选接收设备。"))
+                SettingsSection(CWL("2. 连接车机"), [
+                    .guide(CWL("CarLife"), icon: ("car.fill", .systemIndigo),
+                           CWL("用 USB 线连接 iPhone 和车机，打开车机上的 CarLife，再在飞Car 点「开始连接」。画面只在车机上显示，手机不显示预览。"))
                 ]),
                 SettingsSection(CWL("3. 常见问题"), [
                     .guide(CWL("卡在正在连接"), icon: ("arrow.clockwise", .systemOrange),
                            CWL("核对 iPhone 连的 Wi-Fi 和预设是否同名。仍连不上，关开一次 Wi-Fi，回到 App 重新启动。")),
-                    .guide(CWL("网页打不开或没有画面"), icon: ("exclamationmark.circle", .systemOrange),
-                           CWL("先核对两台设备的 Wi-Fi 和首页地址。能打开但没画面时，先试 HTTP，再把画面设为 H.264、720P、30 帧。")),
-                    .guide(CWL("仪表没有画面"), icon: ("display", .systemPurple),
-                           CWL("确认选对仪表型号、仪表已打开投屏，并在「输出设置」核对仪表 IP。先结束其他投屏。"))
+                    .guide(CWL("车机没有画面"), icon: ("display", .systemPurple),
+                           CWL("确认 USB 线已连接、车机已打开 CarLife，再点「开始连接」。仍无画面，拔线重插后重试。"))
                 ])
             ]
         }
@@ -3663,9 +3648,6 @@ extension ReceiverViewController {
                     self.ninebotVehicle?.garage.selected?.name ?? CWL("未选车辆")
                 }) { [unowned self] in self.ninebotVehiclePage() })
             }
-            if outputMode == .browser {
-                connection.append(.page(CWL("HTTPS 设置"), icon: ("lock.shield", .systemBlue)) { [unowned self] in self.httpsSettingsPage() })
-            }
             return [
                 SettingsSection(CWL("连接与输出"), connection),
                 SettingsSection("CarPlay", [
@@ -3685,8 +3667,7 @@ extension ReceiverViewController {
                     .page(CWL("车辆名称与按钮"), icon: ("car.fill", .systemTeal)) { [unowned self] in self.vehiclePage() },
                     .page(CWL("车把按键（实验）"), icon: ("gamecontroller", .systemBlue)) { [unowned self] in self.handlebarPage() }
                 ]),
-                SettingsSection(CWL("诊断与实验"), footer: CWL("日常使用时手机不显示车机预览画面，省电且不占屏幕；需要测试时打开「显示预览（测试）」即可，车机画面和声音不受影响。"), [
-                    .control(CWL("显示预览（测试）"), icon: ("eye.fill", .systemTeal), previewTestSwitch),
+                SettingsSection(CWL("诊断与实验"), footer: CWL("手机不显示预览画面，画面只在车机上；长按首页状态行也可调出诊断日志。"), [
                     .page(CWL("诊断与实验"), icon: ("stethoscope", .systemTeal), detail: {
                         LocalDiagnosticLog.isDebugModeEnabled ? CWL("调试模式已开启") : nil
                     }) { [unowned self] in self.diagnosticsPage() }
