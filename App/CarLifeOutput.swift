@@ -10,6 +10,7 @@ import CryptoKit
 import CommonCrypto
 import Security
 import Darwin
+import CallKit
 
 /// Sends the CarPlay picture to a head unit's CarLife app over USB and takes touches/keys back.
 /// The head unit exposes protocol com.baidu.CarLifeVehicleProtocol; one EASession carries all
@@ -17,7 +18,7 @@ import Darwin
 /// big-endian inner length in bytes 4...7; verified on-car 2026-12-15: head unit sends
 /// 00 00 00 01 | 00 00 00 0c | inner version frame) followed by the usual CarLife framed message.
 /// Video is H.264 Annex-B on channel 2. Sound stays on the iPhone / Bluetooth.
-final class CarLifeOutput {
+final class CarLifeOutput: NSObject, CXCallObserverDelegate {
     static let protocolName = "com.baidu.CarLifeVehicleProtocol"
     private let queue = DispatchQueue(label: "feicar.carlife", qos: .userInitiated)
     private var session: Session?
@@ -45,6 +46,18 @@ final class CarLifeOutput {
     private let audioDiagLock = NSLock()
     private var appendAudioCalls = 0
     private var audioPeak: Float = 0
+    /// FIX9: call/route reclaim. During a call we only RECORD route grabs
+    /// (fighting the system mid-call can kill hands-free audio); after the
+    /// call ends we reactivate the session, flush stale queued audio and
+    /// re-declare the media stream so music returns to the CarPlay channel.
+    /// iOS gives no API to force output to the virtual CarPlay route or to
+    /// block the system call UI/Bluetooth HFP, so this is best-effort.
+    private var callObserver: CXCallObserver?
+    private var inCall = false
+    private var routeGrabCount = 0
+    private var reclaimCount = 0
+    private var lastRouteWasGrabbed = false
+    private var lastReclaimAt = DispatchTime(uptimeNanoseconds: 0)
     var onLog: ((String) -> Void)?
     var onState: ((String) -> Void)?
     var onTouches: (([TouchPoint]) -> Void)?
@@ -77,6 +90,7 @@ final class CarLifeOutput {
                 },
             ]
             EAAccessoryManager.shared().registerForLocalNotifications()
+            self.registerAudioReclaimObservers()
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(deadline: .now() + 1, repeating: 1)
             timer.setEventHandler { [weak self] in
@@ -263,10 +277,84 @@ final class CarLifeOutput {
         session.video(picture: picture, keyframe: keyframe, parameterSets: parameters.ordered)
     }
 
+    // MARK: FIX9 call/route reclaim
+
+    private func registerAudioReclaimObservers() {
+        let center = NotificationCenter.default
+        observers += [
+            center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
+                guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+                self?.queue.async { self?.scheduleReclaim(reason: "中断结束") }
+            },
+            center.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
+                self?.queue.async { self?.noteRouteChange() }
+            },
+        ]
+        let observer = CXCallObserver()
+        observer.setDelegate(self, queue: .main)
+        callObserver = observer
+        inCall = observer.calls.contains { !$0.hasEnded }
+    }
+
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if call.hasEnded {
+                if self.inCall { self.inCall = false; self.scheduleReclaim(reason: "通话结束") }
+            } else if !self.inCall {
+                self.inCall = true
+                self.log(CWL("FIX9：通话开始，只记录路由不抢夺"))
+            }
+        }
+    }
+
+    /// Route left the CarPlay channel for Bluetooth/speaker while the
+    /// session is up: count it (diagnostic evidence), never fight mid-call.
+    private func noteRouteChange() {
+        guard running else { return }
+        let types = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+        let grabbed = types.contains { [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .builtInSpeaker].contains($0) }
+        if grabbed && !lastRouteWasGrabbed {
+            routeGrabCount += 1
+            log(CWL("FIX9：路由被抢×{1}（{2}）{3}", [String(routeGrabCount),
+                types.map(\.rawValue).joined(separator: ","),
+                inCall ? "，通话中不夺回" : ""]))
+        }
+        lastRouteWasGrabbed = grabbed
+        publishDiag()
+    }
+
+    private func scheduleReclaim(reason: String) {
+        // Let the system finish tearing the call route down first;
+        // reclaiming instantly races it and the head unit may still be
+        // in call state (DeepSeek review 2026-12-20).
+        queue.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            self?.reclaimAudio(reason: reason)
+        }
+    }
+
+    private func reclaimAudio(reason: String) {
+        guard running, !inCall else { return }
+        let now = DispatchTime.now()
+        guard now.uptimeNanoseconds - lastReclaimAt.uptimeNanoseconds > 2_000_000_000 else { return }
+        lastReclaimAt = now
+        reclaimCount += 1
+        // Best-effort: reactivation lets iOS re-evaluate the route; there
+        // is no API to pin output to the virtual CarPlay route.
+        try? AVAudioSession.sharedInstance().setActive(true)
+        try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.none)
+        session?.flushAudioForReclaim()
+        let route = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType.rawValue).joined(separator: ",")
+        log(CWL("FIX9：{1}后夺回×{2}，路由 {3}", [reason, String(reclaimCount), route.isEmpty ? "无" : route]))
+        publishDiag()
+    }
+
     private func stopOnQueue() {
         running = false
         timer?.cancel(); timer = nil
         observers.forEach { NotificationCenter.default.removeObserver($0) }; observers = []
+        callObserver = nil; inCall = false; lastRouteWasGrabbed = false
         session?.close(reason: CWL("CarPlay 已停止")); session = nil
         link?.cancel(); link = nil
         receiveBuffer = Data()
@@ -289,7 +377,7 @@ final class CarLifeOutput {
             if let session { text += "，步骤 \(session.diagStep)" }
             audioDiagLock.lock(); let audioCalls = appendAudioCalls; let peak = audioPeak; audioDiagLock.unlock()
             let route = AVAudioSession.sharedInstance().currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
-            text += "，音频入口×\(audioCalls)，峰值\(String(format: "%.2f", peak))，路由 \(route.isEmpty ? "无" : route)"
+            text += "，音频入口×\(audioCalls)，峰值\(String(format: "%.2f", peak))，路由 \(route.isEmpty ? "无" : route)，FIX9夺回×\(reclaimCount) 路由抢×\(routeGrabCount)\(inCall ? " 通话中" : "")"
             if !accessoryDiag.isEmpty { text += "，\(accessoryDiag)" }
             if let link { text += "，流 \(link.streamDiag)" }
         } else if sessionCreateCount > 0 {
@@ -407,6 +495,26 @@ private final class Link: NSObject, StreamDelegate {
             droppedAudioFrames += 1
             droppedAudioBytes += packet.count
             dropped += 1
+        }
+        return dropped
+    }
+
+    /// FIX9: drop every queued audio packet except a possibly-partial head
+    /// (track change / call reclaim: stale audio must not play out first).
+    @discardableResult
+    func flushDroppableAudio() -> Int {
+        lock.lock(); defer { lock.unlock() }
+        var dropped = 0
+        var index = 1
+        while index < outQueue.count {
+            if outQueue[index].droppableAudio {
+                let packet = outQueue.remove(at: index).data
+                pendingBytes -= packet.count
+                pendingAudioBytes -= packet.count
+                droppedAudioFrames += 1
+                droppedAudioBytes += packet.count
+                dropped += 1
+            } else { index += 1 }
         }
         return dropped
     }
@@ -731,7 +839,7 @@ private final class Session {
         if !commandHistory.isEmpty {
             text += "，收命令史 " + commandHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
         }
-        text += "，握手 FIX8 音频降延迟128K，音频帧 \(audioFramesSent)，音频已发\(audioBytesSent / 1024)KB，音频待发\((channels[3]?.pendingAudioBytes ?? 0) / 1024)KB/估延迟\(String(format: "%.2f", Double(channels[3]?.pendingAudioBytes ?? 0) / 192000))s，音频丢弃×\(channels[3]?.droppedAudioFrames ?? 0)/\((channels[3]?.droppedAudioBytes ?? 0) / 1024)KB，车机音频应答×\(huAudioResponses)\(huAudioLastHex.isEmpty ? "" : "[\(huAudioLastHex)]")\(huPayloadDiag.isEmpty ? "" : "，车机载荷 \(huPayloadDiag)")"
+        text += "，握手 FIX9 夺回+80K，音频帧 \(audioFramesSent)，音频已发\(audioBytesSent / 1024)KB，音频待发\((channels[3]?.pendingAudioBytes ?? 0) / 1024)KB/估延迟\(String(format: "%.2f", Double(channels[3]?.pendingAudioBytes ?? 0) / 192000))s，音频丢弃×\(channels[3]?.droppedAudioFrames ?? 0)/\((channels[3]?.droppedAudioBytes ?? 0) / 1024)KB，清队×\(audioFlushCount)，车机音频应答×\(huAudioResponses)\(huAudioLastHex.isEmpty ? "" : "[\(huAudioLastHex)]")\(huPayloadDiag.isEmpty ? "" : "，车机载荷 \(huPayloadDiag)")"
         if lastKeyCode >= 0 { text += "，末按键码 \(lastKeyCode)" }
         if !sentHistory.isEmpty {
             text += "，发命令史 " + sentHistory.suffix(8).map { "0x" + String($0, radix: 16) }.joined(separator: ">")
@@ -766,6 +874,9 @@ private final class Session {
     private var huPayloadDiag = ""
     private var huAudioLastHex = ""
     private var audioDeclaredForStream = false
+    /// FIX9: last PCM arrival, for track-change gap detection.
+    private var lastAudioAt = DispatchTime(uptimeNanoseconds: 0)
+    private(set) var audioFlushCount = 0
     private var lastKeyCode: Int64 = -1
     private var waitingForKeyframe = true
     private var parameterSetsSent = false
@@ -1021,8 +1132,28 @@ private final class Session {
         audioDeclaredForStream = true
     }
 
+    /// FIX9: after a call, drop stale queued audio and force the next PCM
+    /// frame to re-declare the media stream to the head unit.
+    func flushAudioForReclaim() {
+        channels[3]?.flushDroppableAudio()
+        audioPending = Data()
+        audioDeclaredForStream = false
+        audioFlushCount += 1
+    }
+
     func audio(pcm: Data) {
         guard active, authenticated, streaming, let link = channels[3] else { return }
+        // FIX9 track-change speedup: a >0.8 s PCM gap means a new track /
+        // stream restart; queued audio from before the gap is stale and
+        // would play out before the new track, so drop it immediately.
+        let now = DispatchTime.now()
+        if audioFramesSent > 0,
+           now.uptimeNanoseconds - lastAudioAt.uptimeNanoseconds > 800_000_000 {
+            link.flushDroppableAudio()
+            audioPending = Data()
+            audioFlushCount += 1
+        }
+        lastAudioAt = now
         if !audioDeclaredForStream { sendAudioDeclaration() }
         // FIX7: FIX6 only dropped NEW audio once the shared queue passed
         // 512 KiB (~2.73 s of PCM), so queued stale audio pinned playback
@@ -1031,6 +1162,8 @@ private final class Session {
         // FIX8: cap 96 KiB (~0.5 s) -> 128 KiB (~0.67 s); FIX7 latency was
         // fine in-car but slight stutter remained, so trade a little
         // latency for fewer drop-oldest jumps.
+        // FIX9: 128 -> 80 KiB (~0.42 s) for faster track changes; the gap
+        // flush above does most of the work, the lower cap is secondary.
         audioPending.append(pcm)
         while audioPending.count >= 4096 {
             let chunk = Data(audioPending.prefix(4096))
@@ -1040,7 +1173,7 @@ private final class Session {
             audioBytesSent += 4096
             audioFramesSent += 1
         }
-        link.trimDroppableAudio(capBytes: 128 * 1024)
+        link.trimDroppableAudio(capBytes: 80 * 1024)
     }
 
     func tick() {
